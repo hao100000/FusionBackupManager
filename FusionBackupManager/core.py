@@ -18,10 +18,10 @@ def now():
 
 
 def component(name, identity):
-    stem = re.sub(r'[<>:"/\\|?*\x00-\x1f]', '_', str(name)).strip(' .')[:32] or 'Untitled'
+    stem = re.sub(r'[<>:"/\\|?*\x00-\x1f]', '_', str(name)).strip(' .') or 'Untitled'
     if stem.split('.')[0].upper() in {'CON', 'PRN', 'AUX', 'NUL', *(f'COM{i}' for i in range(10)), *(f'LPT{i}' for i in range(10))}:
         stem = '_' + stem
-    return stem + '__' + hashlib.sha256(str(identity).encode()).hexdigest()[:16]
+    return stem
 
 
 def fingerprint(path):
@@ -128,6 +128,16 @@ class Store:
                 if not isinstance(entry, dict) or not all(k in entry for k in ('file_id', 'version_id', 'local_path', 'sha256', 'size', 'format')):
                     raise ValueError('Invalid manifest entry')
                 self.safe_path(entry['local_path'])
+        names = self.data.get('path_names', {})
+        if not isinstance(names, dict):
+            raise ValueError('Invalid path name registry')
+        for key, entry in names.items():
+            if (not isinstance(entry, dict) or not isinstance(entry.get('identity'), str)
+                    or not isinstance(entry.get('directory'), bool)
+                    or not isinstance(entry.get('path'), str)
+                    or entry['path'].casefold() != key):
+                raise ValueError('Invalid path name reservation')
+            self.safe_path(entry['path'])
 
     def safe_path(self, relative):
         if not isinstance(relative, str) or not relative or Path(relative).is_absolute():
@@ -155,44 +165,58 @@ class Store:
             atomic_json(self.root / 'manifest.previous.json', old)
         atomic_json(self.path, self.data)
 
+    def _allocate_name(self, parent, label, identity, directory=False, extension=''):
+        """Reserve readable paths by full identity, using hashes only on collision."""
+        names = self.data.setdefault('path_names', {})
+        # Directory identities keep their assigned path across reloads and renames.
+        for entry in names.values():
+            path = Path(entry['path'])
+            if (entry['identity'] == identity and path.parent == parent
+                    and entry['directory'] == directory
+                    and (not (self.root / path).exists()
+                         or (directory and (self.root / path).is_dir()))):
+                return path
+        occupied = {p.name.casefold() for p in (self.root / parent).iterdir()} if (self.root / parent).is_dir() else set()
+        digest = hashlib.sha256(identity.encode('utf-8')).hexdigest()
+        suffixes = [''] + ['__' + digest[:n] for n in range(8, 65, 4)]
+        index = 0
+        while True:
+            suffix = suffixes[index] if index < len(suffixes) else '__' + digest + '_' + str(index - len(suffixes) + 2)
+            candidate = parent / (label + suffix + extension)
+            key = candidate.as_posix().casefold()
+            # Metadata names are reserved even before they exist on disk.
+            reserved = parent == Path('.') and candidate.name.casefold() in {
+                'logs', 'manifest.json', 'manifest.previous.json', 'last-result.json', '.backup.lock'}
+            if not reserved and key not in names and candidate.name.casefold() not in occupied:
+                names[key] = dict(path=candidate.as_posix(), identity=identity, directory=directory)
+                return candidate
+            index += 1
+
     def relative_destination(self, item, fmt, reserve=0):
-        """Keep legacy names where possible; fit long paths without moving old data."""
-        parts = [component(item.project_name, item.project_id)]
-        parts += [component(name, ident) for name, ident in item.folders]
-        stem = component(item.name, item.file_id) + f'_v{item.version}__' + hashlib.sha256(item.version_id.encode()).hexdigest()[:16]
-        def fits(relative):
-            # Reserve room for a no-overwrite repair suffix and Fusion's staging path.
-            return len(str(self.root / relative)) + reserve <= 240
-        relative = Path(*parts, stem + '.' + fmt)
-        if fits(relative):
-            return relative
-        short_stem = component(item.name[:8], item.file_id) + f'_v{item.version}__' + hashlib.sha256(item.version_id.encode()).hexdigest()[:16]
-        short_parts = [component(item.project_name[:8], item.project_id)]
-        short_parts += [component(name[:6], ident) for name, ident in item.folders]
-        relative = Path(*short_parts, short_stem + '.' + fmt)
-        if fits(relative):
-            return relative
-        # Arbitrarily deep trees cannot fit a legacy Windows path. Retain the full
-        # hierarchy in the manifest and group by the entire folder-ID chain.
-        chain = json.dumps([item.project_id, [ident for _, ident in item.folders]], ensure_ascii=False)
-        folder_key = hashlib.sha256(chain.encode()).hexdigest()[:32]
-        relative = Path(short_parts[0], '_deep__' + folder_key, short_stem + '.' + fmt)
-        if fits(relative):
-            return relative
-        # Extremely long destination roots still cannot be repaired safely.
-        raise ValueError('Destination path too long even after compaction; choose a shorter backup directory')
+        identity = lambda *parts: json.dumps(parts, ensure_ascii=False)
+        relative = self._allocate_name(Path('.'), component(item.project_name, item.project_id),
+                                       identity('project', item.project_id), directory=True)
+        chain = [item.project_id]
+        for name, ident in item.folders:
+            chain.append(ident)
+            relative = self._allocate_name(relative, component(name, ident),
+                                           identity('folder', chain), directory=True)
+        relative = self._allocate_name(relative, component(item.name, item.file_id) + f'_v{item.version}',
+                                       identity('file', item.project_id, chain, item.file_id, item.version_id, fmt),
+                                       extension='.' + fmt)
+        # Keep the source hierarchy intact. Reserve room for export staging as well.
+        units = lambda value: len(str(value).encode('utf-16-le')) // 2
+        parent_length = units(self.root / relative.parent) + len('/.export-12345678/payload.' + fmt)
+        if max(units(self.root / relative) + reserve, parent_length) > 240 or any(units(part) > 255 for part in relative.parts):
+            raise ValueError('Destination path too long; choose a shorter backup directory. '
+                             '保存先を短くしてください（元の階層は自動短縮しません）: ' + str(self.root / relative))
+        return relative
 
     def destination(self, item, fmt):
         path = self.safe_path(self.relative_destination(item, fmt).as_posix())
-        if path.exists():
-            relative = self.relative_destination(item, fmt, reserve=10)
-            candidate = self.safe_path(relative.as_posix())
-            while True:
-                path = candidate.with_name(candidate.stem + '__' + uuid.uuid4().hex[:8] + candidate.suffix)
-                if not path.exists():
-                    break
         path.parent.mkdir(parents=True, exist_ok=True)
         return path
+
 
 
 def formats(item, settings):

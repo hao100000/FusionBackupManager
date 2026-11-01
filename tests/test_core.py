@@ -190,7 +190,7 @@ class BackupTests(unittest.TestCase):
             value = component(name, 'id')
             self.assertFalse(any(c in value for c in '<>:"/\\|?*\x00'))
             self.assertNotIn(value.split('.')[0].upper(), ['CON', 'COM1'])
-        self.assertNotEqual(component('same', 'a'), component('same', 'b'))
+        self.assertEqual(component('same', 'a'), 'same')
         self.assertEqual(component('same', 'a'), component('same', 'a'))
 
     def test_incremental_false_keeps_previous_copy(self):
@@ -260,32 +260,20 @@ class BackupTests(unittest.TestCase):
         self.assertEqual(len(Store(self.root).data['files']), 1)
 
     def test_destination_path_limit_fails_before_export(self):
-        if os.name != 'nt':
-            self.skipTest('Windows path policy')
-        deep = self.root / ('a' * max(1, 180 - len(str(self.root)) - 1))
-        result = Backup(deep, Adapter([item()])).run([])
+        deep = item(folders=[('Long folder ' + 'x' * 60, str(i)) for i in range(6)])
+        result, adapter = self.run_backup([deep])
         self.assertEqual(result['status'], 'FAILED')
-        self.assertTrue(any('too long' in value for value in result['errors']))
-
-    def test_long_path_compacted_and_hierarchy_mapped_without_export_failure(self):
-        deep = item(folders=[('Long folder ' + str(i) + 'x' * 30, 'folder-' + str(i)) for i in range(12)])
-        result, adapter = self.run_backup([deep])
-        self.assertEqual(result['status'], 'SUCCESS')
-        entry = Store(self.root).data['files'][0]
-        self.assertIn('_deep__', entry['local_path'])
-        self.assertLessEqual(len(str(self.root / entry['local_path'])), 240)
-        self.assertEqual(entry['folders'], [list(value) for value in deep.folders])
-        result, adapter = self.run_backup([deep])
-        self.assertEqual(result['skipped'], 1)
         self.assertEqual(adapter.calls, [])
+        self.assertTrue(any('too long' in value for value in result['errors']))
+        self.assertFalse(any('_deep__' in str(p) for p in self.root.rglob('*')))
 
-    def test_compact_repair_never_replaces_existing_file(self):
-        deep = item(folders=[('Folder ' + str(i), str(i)) for i in range(12)])
-        self.run_backup([deep])
+    def test_readable_repair_never_replaces_existing_file(self):
+        source = item(folders=[('Parts', 'parts')])
+        self.run_backup([source])
         entry = Store(self.root).data['files'][0]
         original = self.root / entry['local_path']
         original.write_bytes(b'damage')
-        result, _ = self.run_backup([deep])
+        result, _ = self.run_backup([source])
         self.assertEqual(result['exported'], 1)
         self.assertEqual(original.read_bytes(), b'damage')
         self.assertNotEqual(Store(self.root).data['files'][-1]['local_path'], entry['local_path'])
@@ -308,12 +296,94 @@ class BackupTests(unittest.TestCase):
         self.assertEqual(len(calls), 3)
         self.assertTrue(verify(self.root)[0]['valid'])
 
-    def test_short_path_names_remain_compatible(self):
+    def test_readable_names_preserve_full_name(self):
         store = Store(self.root)
         source = item()
-        old_name = (component(source.project_name, source.project_id) + '/' + component(source.name, source.file_id)
-                    + '_v1__' + __import__('hashlib').sha256(source.version_id.encode()).hexdigest()[:16] + '.f3d')
-        self.assertEqual(store.relative_destination(source, 'f3d').as_posix(), old_name)
+        source.name = 'A long original name ' + 'x' * 35
+        self.assertEqual(store.relative_destination(source, 'f3d').as_posix(),
+                         'Project/' + source.name + '_v1.f3d')
+
+    def test_case_and_sanitization_collisions_keep_ids_across_reload(self):
+        a, b = item(identity='a'), item(identity='b')
+        a.name, b.name = 'Part?', 'part*'
+        result, _ = self.run_backup([a, b])
+        self.assertEqual(result['exported'], 2)
+        entries = Store(self.root).data['files']
+        self.assertEqual(entries[0]['local_path'], 'Project/Part__v1.f3d')
+        self.assertRegex(entries[1]['local_path'], r'Project/part__v1__[0-9a-f]{8}\.f3d')
+        result, adapter = self.run_backup([a, b])
+        self.assertEqual(result['skipped'], 2)
+        self.assertEqual(adapter.calls, [])
+
+    def test_folder_collision_is_persistent_and_keeps_files_separate(self):
+        a = item(identity='a', folders=[('Parts', 'folder-a')])
+        b = item(identity='b', folders=[('parts', 'folder-b')])
+        result, _ = self.run_backup([a, b])
+        self.assertEqual(result['exported'], 2)
+        store = Store(self.root)
+        self.assertEqual(store.data['files'][0]['local_path'], 'Project/Parts/Part_v1.f3d')
+        self.assertRegex(store.data['files'][1]['local_path'], r'Project/parts__[0-9a-f]{8}/Part_v1\.f3d')
+        c = item(version=2, identity='b', folders=[('parts', 'folder-b')])
+        target = store.relative_destination(c, 'f3d')
+        self.assertEqual(target.parent.as_posix(), str(Path(store.data['files'][1]['local_path']).parent).replace('\\', '/'))
+
+    def test_same_version_number_with_different_version_id_is_not_overwritten(self):
+        first, second = item(), item()
+        second.version_id = 'another-full-version-id'
+        result, _ = self.run_backup([first, second])
+        self.assertEqual(result['exported'], 2)
+        entries = Store(self.root).data['files']
+        self.assertNotEqual(entries[0]['local_path'], entries[1]['local_path'])
+        self.assertEqual(entries[1]['version_id'], second.version_id)
+        self.assertEqual((self.root / entries[0]['local_path']).read_bytes(), b'file:version:1:f3d')
+
+    def test_same_project_name_uses_separate_directories_by_full_id(self):
+        first, second = item(), item(identity='other-file')
+        second.project_id = 'other-project'
+        result, _ = self.run_backup([first, second])
+        self.assertEqual(result['exported'], 2)
+        entries = Store(self.root).data['files']
+        self.assertEqual(entries[0]['local_path'], 'Project/Part_v1.f3d')
+        self.assertRegex(entries[1]['local_path'], r'Project__[0-9a-f]{8}/Part_v1\.f3d')
+
+    def test_hash_prefix_collision_extends_hash(self):
+        store = Store(self.root)
+        with patch('FusionBackupManager.core.hashlib.sha256') as digest:
+            digest.return_value.hexdigest.return_value = 'a' * 64
+            first = store.relative_destination(item(identity='a'), 'f3d')
+            second = store.relative_destination(item(identity='b'), 'f3d')
+            third = store.relative_destination(item(identity='c'), 'f3d')
+        self.assertEqual(first.name, 'Part_v1.f3d')
+        self.assertEqual(second.name, 'Part_v1__aaaaaaaa.f3d')
+        self.assertEqual(third.name, 'Part_v1__aaaaaaaaaaaa.f3d')
+
+    def test_unmanaged_directory_and_metadata_names_are_preserved(self):
+        (self.root / 'Project').mkdir()
+        (self.root / 'Project' / 'keep.txt').write_text('keep')
+        result, _ = self.run_backup()
+        self.assertEqual(result['exported'], 1)
+        entry = Store(self.root).data['files'][0]
+        self.assertRegex(entry['local_path'], r'Project__[0-9a-f]{8}/Part_v1\.f3d')
+        self.assertEqual((self.root / 'Project' / 'keep.txt').read_text(), 'keep')
+        source = item()
+        source.project_name = 'logs'
+        source.project_id = 'another-project'
+        self.assertRegex(Store(self.root).relative_destination(source, 'f3d').as_posix(), r'logs__[0-9a-f]{8}/')
+
+    def test_legacy_manifest_without_name_registry_still_skips_verified_file(self):
+        self.run_backup()
+        store = Store(self.root)
+        entry = store.data['files'][0]
+        old = self.root / entry['local_path']
+        legacy = self.root / 'legacy__0123456789abcdef_v1__0123456789abcdef.f3d'
+        old.rename(legacy)
+        entry['local_path'] = legacy.name
+        store.data.pop('path_names')
+        store.save()
+        result, adapter = self.run_backup()
+        self.assertEqual(result['skipped'], 1)
+        self.assertEqual(adapter.calls, [])
+        self.assertTrue(legacy.exists())
 
     def test_detailed_activity_tracks_real_export_steps_and_context(self):
         events = []
