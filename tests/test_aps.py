@@ -115,6 +115,30 @@ class APSTests(unittest.TestCase):
         self.assertIn('/objects/key%2Fpath.f3z/signeds3download',self.http.calls[-1][1])
         self.assertTrue(all(c[0] in ('GET','POST') for c in self.http.calls))
 
+    def test_singleton_arrays_from_live_aps_are_supported(self):
+        original = self.http.json
+        def arrays(*args, **kwargs):
+            status, headers, value = original(*args, **kwargs)
+            if value.get('data', {}).get('type') in ('jobs', 'downloads'):
+                value = dict(value, data=[value['data']])
+            return status, headers, value
+        self.http.json = arrays
+        self.export()
+        self.assertTrue(self.path.exists())
+        self.assertEqual(sum(c[0] == 'POST' for c in self.http.calls), 1)
+
+    def test_ambiguous_or_malformed_job_resources_are_rejected(self):
+        original = self.http.json
+        for resource in ([], [{}, {}], [None], 'jobs', None):
+            def malformed(method, url, *args, **kwargs):
+                if method == 'POST':
+                    return 202, {}, {'data': resource}
+                return original(method, url, *args, **kwargs)
+            self.http.json = malformed
+            with self.assertRaises(APSError):
+                self.export()
+            self.assertFalse(self.path.exists())
+
     def test_ids_are_encoded_not_interpolated_as_query(self):
         self.parent.project_id='a.project space'
         self.parent.version_id='urn:adsk:file?version=7'

@@ -1,12 +1,12 @@
 # クラウドAPIによるF3Z保存（1.1.0・試験機能）
 
-外部参照付き設計を、Autodesk Platform Services（APS）のData Management APIでF3Zとして取得します。PCの自動クリック、Fusion内部コマンド、リンク解除は使いません。初期状態は無効です。Client ID・対象Hubへの権限が必要で、実際のF3Z生成・復元はまだ未検証です。
+外部参照付き設計を、Autodesk Platform Services（APS）のData Management APIでF3Zとして取得します。PCの自動クリック、Fusion内部コマンド、リンク解除は使いません。初期状態は無効です。Client ID・対象Hubへの権限が必要で、1.1.2で実際のPKCE認証・F3Z対応形式・生成要求とprocessing状態を確認しました。取得完了・Fusionでの復元は未検証です。
 
 ## 最初の登録
 
 Client IDはAPSにアプリを登録すると発行される公開の識別子です。Fusionのアカウント名やライセンス番号ではありません。Client Secretは使いません。
 
-1. 配布者が[APSのアプリ管理](https://aps.autodesk.com/myapps)へ自分のAutodeskアカウントでログインし、アプリを作成します。
+1. 配布者が[APSのアプリ管理](https://aps.autodesk.com/myapps)へ自分のAutodeskアカウントでログインします。必要なAPSプランへの登録後、Developer Hubを作成・有効化し、そのApplicationsからアプリを作成します。プランの費用・契約条件は登録画面で確認してください。
 2. アプリ種別は **Desktop, Mobile, Single-Page App（公開クライアント／PKCE）** を選び、Data Management APIを利用できるよう設定します。管理画面の表記は変更される場合があります。
 3. Callback URL／Redirect URIを **`http://localhost:8765/callback`** に登録します。末尾のスラッシュも含め、この文字列と一致させてください。
 4. 発行された **Client ID** を控えます。秘密鍵をアドインへ入れないでください。対象Hubでアプリの追加設定が必要かは、Hubの管理者・現行のAPS案内で確認してください。
@@ -17,7 +17,7 @@ Client IDはAPSにアプリを登録すると発行される公開の識別子�
 
 ## Fusionでの使い方
 
-1. バックアップが停止している状態で、アドインのファイル一式を更新し、Fusionの「スクリプトとアドイン」で停止→再実行します。メニューの1.1.0表示を確認します。
+1. バックアップが停止している状態で、アドインのファイル一式を更新し、Fusionの「スクリプトとアドイン」で停止→再実行します。メニューの1.1.2表示を確認します。
 2. バックアップ画面で **「外部参照のF3Z（APS・試験機能）」** を展開します。
 3. **「クラウドAPIでF3Zを取得」** をオンにしてClient IDを入力します。Fusion Archiveも有効にします。最初は小さな試験プロジェクトだけを選び、別の試験用保存先を使ってください。
 4. Start Backupを押します。外部参照付き設計のF3Z取得時に初回だけブラウザーが開くので、Autodeskへログインし、アクセスに同意してFusionへ戻ります。認証は5分でタイムアウトします。

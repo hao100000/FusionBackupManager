@@ -354,6 +354,18 @@ def validate_f3z(path, checkpoint=lambda: None, max_unpacked=50 * 1024**3):
         raise APSError('F3Z archive structure or CRC validation failed') from None
 
 
+def archive_resource(value):
+    """APS may wrap the single archive resource in a one-element array."""
+    data = value.get('data')
+    if isinstance(data, list):
+        if len(data) != 1:
+            raise APSError('APS returned an ambiguous archive resource count')
+        data = data[0]
+    if not isinstance(data, dict):
+        raise APSError('APS returned an invalid archive resource')
+    return data
+
+
 class Archives:
     def __init__(self, tokens, http=None, clock=time.monotonic, sleep=time.sleep, job_timeout=1800):
         self.tokens, self.http = tokens, http or HTTP()
@@ -395,7 +407,7 @@ class Archives:
             attributes={'format': {'fileType': 'f3z'}},
             relationships={'source': {'data': {'type': 'versions', 'id': item.version_id}}}))
         value = self.request('POST', API + project + '/downloads', checkpoint, payload)[2]
-        job = value.get('data', {})
+        job = archive_resource(value)
         if job.get('type') != 'jobs' or not isinstance(job.get('id'), str) or not job['id']:
             raise APSError('APS did not return an archive job ID')
         job_id = job['id']
@@ -414,7 +426,7 @@ class Archives:
                     raise APSError('APS returned an unexpected archive download location')
                 value = self.request('GET', url, checkpoint)[2]
                 break
-            data = value.get('data', {})
+            data = archive_resource(value)
             if data.get('type') == 'downloads':
                 break
             if data.get('type') != 'jobs' or data.get('id') != job_id:
@@ -426,7 +438,7 @@ class Archives:
                 checkpoint()
                 self.sleep(0.1)
         checkpoint()
-        data = value.get('data', {})
+        data = archive_resource(value)
         relations = data.get('relationships', {})
         source = relations.get('source', {}).get('data', {})
         if (data.get('type') != 'downloads' or data.get('id') != job_id
