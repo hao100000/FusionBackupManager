@@ -6,6 +6,7 @@
 - API結果はfileType=f3d、sourceなしでしたが、実体はF3Zパッケージ。ルートManifestとDesignDescriptionのルート設計に含まれるaboutが要求版IDと一致することを必須にしました。APIがsourceを返す場合は既存の版照合も維持します。ファイル名・拡張子だけでは成功扱いにしません。
 - 実際のstorage URNに対するsigneds3downloadは404となりました。APIが返すstorage.meta.link.hrefを許可ホスト検査後にBearerなしで取得する経路を追加。リンクがない既存応答には従来経路を維持します。
 - 単体テスト118件成功。F3D表記・sourceなしの実応答形式、内部親版IDの不一致・メタデータ欠落・不正構造、署名リンクの不正ホスト拒否を追加検証。全体のZIP構造・CRCと内部親版IDを確認後、サイズ・SHA-256を記録しました。
+- 追加でABU2026/ABU25_1_inwheel_ver2_f00_assy v1も取得成功（77,528バイト）。CRC・内部親版ID一致を確認。SHA-256は8c4c2c9175e7e176483a3133f13658680f1a37575470fea8e1172c231f6dd450。生成待ちは約310秒、完了済みジョブからの取得・検証は約3.5秒。試験出力はaps-trial-6d01bae5/assembly.f3z。Fusion復元は未検証です。
 - 完了済み生成ジョブからの取得・検証は約3.9秒。クラウド生成は別途数分かかっており、この値を生成込み速度とは扱いません。
 - Fusionへの取り込み、親子関係・配置・履歴の復元、修正版のFusion内UIと大量実行は未検証。試験ファイルは作業領域aps-trial-46ceaeb2/assembly.f3zに保存。元設計・既存バックアップ・保存先・cloud_f3z=falseは維持しています。
 

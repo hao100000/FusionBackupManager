@@ -1,6 +1,6 @@
 # クラウドAPIによるF3Z保存（1.1.0・試験機能）
 
-外部参照付き設計を、Autodesk Platform Services（APS）のData Management APIでF3Zとして取得します。PCの自動クリック、Fusion内部コマンド、リンク解除は使いません。初期状態は無効です。Client ID・対象Hubへの権限が必要で、1.1.3で実際のPKCE認証と外部参照付き設計1件のF3Z取得・CRC・親版ID一致まで確認しました。Fusionでの復元は未検証です。
+外部参照付き設計を、Autodesk Platform Services（APS）のData Management APIでF3Zとして取得します。PCの自動クリック、Fusion内部コマンド、リンク解除は使いません。初期状態は無効です。Client ID・対象Hubへの権限が必要で、1.1.3で実際のPKCE認証と外部参照付き設計2件のF3Z取得・CRC・親版ID一致まで確認しました。Fusionでの復元は未検証です。
 
 ## 最初の登録
 
