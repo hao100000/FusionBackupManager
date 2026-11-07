@@ -19,11 +19,14 @@ from FusionBackupManager.core import Cancelled, Backup, Store
 from test_core import Adapter, item
 
 
-def archive_bytes(name='part.f3d'):
+def archive_bytes(name='part.f3d', version='file:version:1'):
     out = io.BytesIO()
     with zipfile.ZipFile(out, 'w') as archive:
         archive.writestr(name, b'CAD payload')
-        archive.writestr('manifest.json', b'{"relations":[]}')
+        archive.writestr('Manifest.json', json.dumps({'root': name}))
+        archive.writestr('DesignDescription.json', json.dumps({'designDescription': {
+            'designGraphs': [{'rootIds': [1], 'designObjects': [
+                {'id': 1, 'relativePath': name, 'about': version}]}]}}))
     return out.getvalue()
 
 
@@ -46,7 +49,7 @@ class Protocol:
             relationships={'source': {'data': {'type':'versions','id':version}},
                            'storage': {'data': {'type':'objects','id':'urn:adsk.objects:os.object:bucket/key/path.f3z'}}}))
         self.signed = {'status':'complete','url':'https://bucket.s3.amazonaws.com/archive?signature=SECRET'}
-        self.bytes = archive_bytes()
+        self.bytes = archive_bytes(version=version)
         self.download_hook = lambda: None
     def json(self, method, url, token=None, body=None, form=False):
         check_route(method, url)
@@ -143,6 +146,7 @@ class APSTests(unittest.TestCase):
         self.parent.project_id='a.project space'
         self.parent.version_id='urn:adsk:file?version=7'
         self.http.details['data']['relationships']['source']['data']['id']=self.parent.version_id
+        self.http.bytes=archive_bytes(version=self.parent.version_id)
         self.http.redirect='/data/v1/projects/a.project%20space/downloads/job1'
         self.export()
         self.assertIn('urn%3Aadsk%3Afile%3Fversion%3D7/downloadFormats',self.http.calls[0][1])
@@ -175,7 +179,7 @@ class APSTests(unittest.TestCase):
     def test_download_requires_exact_source_and_format(self):
         data=self.http.details['data']
         mutations=[lambda:data['relationships']['source']['data'].update(id='other-version'),
-                   lambda:data['attributes']['format'].update(fileType='f3d'),
+                   lambda:data['attributes']['format'].update(fileType='step'),
                    lambda:data.update(id='different-job')]
         for mutate in mutations:
             self.http=Protocol(); self.client.http=self.http; data=self.http.details['data']
@@ -183,6 +187,39 @@ class APSTests(unittest.TestCase):
             with self.assertRaisesRegex(APSError,'does not match'):
                 self.export()
             self.assertFalse(self.path.exists())
+
+    def test_live_f3d_label_and_missing_source_require_exact_package_root(self):
+        self.http.details['data']['attributes']['format']['fileType'] = 'f3d'
+        del self.http.details['data']['relationships']['source']
+        self.http.details['data']['relationships']['storage']['meta'] = {
+            'link': {'href': 'https://cdn.us.oss.api.autodesk.com/archive?signature=SECRET'}}
+        self.export()
+        self.assertTrue(self.path.exists())
+        self.assertFalse(any(c[1].endswith('/signeds3download') for c in self.http.calls))
+
+    def test_wrong_package_root_version_is_rejected_even_if_api_source_matches(self):
+        self.http.bytes = archive_bytes(version='other-version')
+        with self.assertRaisesRegex(APSError, 'package root'):
+            self.export()
+
+    def test_missing_or_malformed_package_metadata_is_rejected(self):
+        for metadata in (None, {'designDescription': {'designGraphs': [None]}}):
+            out = io.BytesIO()
+            with zipfile.ZipFile(out, 'w') as archive:
+                archive.writestr('part.f3d', b'CAD payload')
+                archive.writestr('Manifest.json', '{"root":"part.f3d"}')
+                if metadata is not None:
+                    archive.writestr('DesignDescription.json', json.dumps(metadata))
+            self.http.bytes = out.getvalue()
+            with self.assertRaisesRegex(APSError, 'package root'):
+                self.export()
+
+    def test_storage_link_is_validated_before_download(self):
+        self.http.details['data']['relationships']['storage']['meta'] = {
+            'link': {'href': 'https://attacker.example/archive'}}
+        with self.assertRaisesRegex(APSError, 'Untrusted'):
+            self.export()
+        self.assertFalse(self.path.exists())
 
     def test_missing_storage_or_incomplete_storage_is_rejected(self):
         self.http.details['data']['relationships']['storage']['data']['id']='wrong-storage'

@@ -1,5 +1,14 @@
 # テスト結果（2026-10-21 JST）
 
+## APSの実F3Z取得（1.1.3、2026-11-07 JST）
+
+- Fusionを起動せず、ABU2026/R2/04Spearhead_Hand/R2_04SH_01_3dp v6をAPS経由で取得。398,724バイト、親と参照部品のF3D各1件、Manifest.json、DesignDescription.jsonを確認しました。SHA-256は345e64d6a599a5b5e6cab770a722e0ca54b008f8b33e5b45fa9c606e84050edb。
+- API結果はfileType=f3d、sourceなしでしたが、実体はF3Zパッケージ。ルートManifestとDesignDescriptionのルート設計に含まれるaboutが要求版IDと一致することを必須にしました。APIがsourceを返す場合は既存の版照合も維持します。ファイル名・拡張子だけでは成功扱いにしません。
+- 実際のstorage URNに対するsigneds3downloadは404となりました。APIが返すstorage.meta.link.hrefを許可ホスト検査後にBearerなしで取得する経路を追加。リンクがない既存応答には従来経路を維持します。
+- 単体テスト118件成功。F3D表記・sourceなしの実応答形式、内部親版IDの不一致・メタデータ欠落・不正構造、署名リンクの不正ホスト拒否を追加検証。全体のZIP構造・CRCと内部親版IDを確認後、サイズ・SHA-256を記録しました。
+- 完了済み生成ジョブからの取得・検証は約3.9秒。クラウド生成は別途数分かかっており、この値を生成込み速度とは扱いません。
+- Fusionへの取り込み、親子関係・配置・履歴の復元、修正版のFusion内UIと大量実行は未検証。試験ファイルは作業領域aps-trial-46ceaeb2/assembly.f3zに保存。元設計・既存バックアップ・保存先・cloud_f3z=falseは維持しています。
+
 ## APS実接続と応答形式の修正（1.1.2、2026-11-07 JST）
 
 - 公開クライアント（Authorization Code with PKCE）を実登録し、data:read / data:createで認証成功。トークンをWindows DPAPIで保存。Client IDは端末設定だけに保存し、認証情報をリポジトリへ追加していません。

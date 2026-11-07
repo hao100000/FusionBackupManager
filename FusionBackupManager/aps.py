@@ -354,6 +354,28 @@ def validate_f3z(path, checkpoint=lambda: None, max_unpacked=50 * 1024**3):
         raise APSError('F3Z archive structure or CRC validation failed') from None
 
 
+def validate_archive_source(path, version_id):
+    """Bind the package root itself to the requested saved version, not its suffix."""
+    try:
+        with zipfile.ZipFile(path) as archive:
+            def metadata(name):
+                info = archive.getinfo(name)
+                if info.file_size > 4 * 1024 * 1024:
+                    raise ValueError()
+                return json.loads(archive.read(info))
+            root = metadata('Manifest.json')['root']
+            if not isinstance(root, str) or not root.lower().endswith('.f3d'):
+                raise ValueError()
+            archive.getinfo(root)
+            graphs = metadata('DesignDescription.json')['designDescription']['designGraphs']
+            matches = [obj for graph in graphs for obj in graph['designObjects']
+                       if obj.get('id') in graph['rootIds'] and obj.get('relativePath') == root]
+            if len(matches) != 1 or matches[0].get('about') != version_id:
+                raise ValueError()
+    except (KeyError, TypeError, AttributeError, ValueError, OSError, zipfile.BadZipFile):
+        raise APSError('F3Z package root does not match the requested saved version') from None
+
+
 def archive_resource(value):
     """APS may wrap the single archive resource in a one-element array."""
     data = value.get('data')
@@ -441,9 +463,12 @@ class Archives:
         data = archive_resource(value)
         relations = data.get('relationships', {})
         source = relations.get('source', {}).get('data', {})
+        # Some live Fusion responses label the package f3d and omit source.
+        # The job ID remains bound to our POST; the downloaded root version is checked below.
         if (data.get('type') != 'downloads' or data.get('id') != job_id
-                or data.get('attributes', {}).get('format', {}).get('fileType', '').lower() != 'f3z'
-                or source.get('type') != 'versions' or source.get('id') != item.version_id):
+                or data.get('attributes', {}).get('format', {}).get('fileType', '').lower() not in ('f3z', 'f3d')
+                or ('source' in relations and (source.get('type') != 'versions'
+                                               or source.get('id') != item.version_id))):
             raise APSError('APS archive does not match the requested saved version and format')
         storage = relations.get('storage', {}).get('data', {})
         urn = storage.get('id', '')
@@ -453,12 +478,21 @@ class Archives:
         bucket, separator, key = urn[len(prefix):].partition('/')
         if not separator or not bucket or not key:
             raise APSError('APS archive has an invalid storage object')
-        signed_url = API + '/oss/v2/buckets/' + urllib.parse.quote(bucket, safe='') + '/objects/' + urllib.parse.quote(key, safe='') + '/signeds3download'
-        signed = self.request('GET', signed_url, checkpoint)[2]
-        if signed.get('status') not in (None, 'complete') or not isinstance(signed.get('url'), str):
-            raise APSError('APS archive storage is not ready for a complete download')
+        # Current Fusion downloads provide a signed storage link. Never send a bearer to it.
+        link = relations.get('storage', {}).get('meta', {}).get('link', {}).get('href')
+        if link is not None:
+            if not isinstance(link, str):
+                raise APSError('APS archive has an invalid storage link')
+            url = download_url(link)
+        else:
+            signed_url = API + '/oss/v2/buckets/' + urllib.parse.quote(bucket, safe='') + '/objects/' + urllib.parse.quote(key, safe='') + '/signeds3download'
+            signed = self.request('GET', signed_url, checkpoint)[2]
+            if signed.get('status') not in (None, 'complete') or not isinstance(signed.get('url'), str):
+                raise APSError('APS archive storage is not ready for a complete download')
+            url = signed['url']
         report('cloud_download')
-        self.http.download(signed['url'], path, checkpoint)
+        self.http.download(url, path, checkpoint)
         checkpoint()
         report('cloud_validate')
         validate_f3z(path, checkpoint)
+        validate_archive_source(path, item.version_id)
