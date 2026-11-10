@@ -51,6 +51,7 @@ def check_route(method, url):
     allowed = allowed or (method == 'GET' and (
         re.fullmatch(r'/data/v1/projects/[^/]+/(jobs|downloads)/[^/]+', path)
         or re.fullmatch(r'/data/v1/projects/[^/]+/versions/[^/]+/downloadFormats', path)
+        or re.fullmatch(r'/data/v1/projects/[^/]+/versions/[^/]+', path)
         or re.fullmatch(r'/oss/v2/buckets/[^/]+/objects/[^/]+/signeds3download', path)))
     if not allowed:
         raise APSError('APS operation is not permitted by the backup client')
@@ -496,3 +497,59 @@ class Archives:
         report('cloud_validate')
         validate_f3z(path, checkpoint)
         validate_archive_source(path, item.version_id)
+
+
+    def export_native(self, item, path, checkpoint, report):
+        """Read the exact saved standalone F3D bytes without opening a Fusion document."""
+        if item.reference_state != 'none' or item.extension != 'f3d':
+            raise APSError('Direct F3D requires a standalone saved design')
+        project = urllib.parse.quote(item.project_id, safe='')
+        version = urllib.parse.quote(item.version_id, safe='')
+        report('cloud_formats')
+        value = self.request('GET', API + '/data/v1/projects/' + project + '/versions/' + version, checkpoint)[2]
+        data = archive_resource(value)
+        if (data.get('type') != 'versions' or data.get('id') != item.version_id
+                or data.get('relationships', {}).get('item', {}).get('data', {}).get('id') != item.file_id):
+            raise APSError('APS storage version does not match requested saved design')
+        storage = data.get('relationships', {}).get('storage', {}).get('data', {})
+        prefix = 'urn:adsk.objects:os.object:'
+        urn = storage.get('id', '')
+        if storage.get('type') != 'objects' or not isinstance(urn, str) or not urn.startswith(prefix):
+            raise APSError('APS version has no valid native storage object')
+        bucket, separator, key = urn[len(prefix):].partition('/')
+        if not separator or not bucket or not key or not key.lower().endswith('.f3d'):
+            raise APSError('APS version storage is not a native F3D object')
+        signed_url = API + '/oss/v2/buckets/' + urllib.parse.quote(bucket, safe='') + '/objects/' + urllib.parse.quote(key, safe='') + '/signeds3download'
+        signed = self.request('GET', signed_url, checkpoint)[2]
+        if signed.get('status') not in (None, 'complete') or not isinstance(signed.get('url'), str):
+            raise APSError('Native F3D storage is not ready')
+        report('cloud_download')
+        self.http.download(signed['url'], path, checkpoint)
+        report('cloud_validate')
+        validate_native_f3d(path, checkpoint)
+
+
+def validate_native_f3d(path, checkpoint=lambda: None):
+    """ZIP/CRC and reference-marker checks only; Fusion restore remains unverified."""
+    try:
+        with zipfile.ZipFile(path) as archive:
+            names = archive.namelist()
+            if ('Manifest.dat' not in names or not any(n.endswith('/Manifest.dat') for n in names)
+                    or len(names) > 100000 or sum(i.file_size for i in archive.infolist()) > 50 * 1024**3):
+                raise ValueError()
+            if 'ComponentReferenceData.json' in names:
+                info = archive.getinfo('ComponentReferenceData.json')
+                if info.file_size > 4 * 1024 * 1024 or json.loads(archive.read(info)):
+                    raise APSError('Native F3D still contains component references; F3Z is required')
+            for info in archive.infolist():
+                checkpoint()
+                if info.flag_bits & 1:
+                    raise ValueError()
+                if not info.is_dir():
+                    with archive.open(info) as source:
+                        while source.read(256 * 1024):
+                            checkpoint()
+    except APSError:
+        raise
+    except (OSError, KeyError, ValueError, RuntimeError, NotImplementedError, zipfile.BadZipFile):
+        raise APSError('Native F3D structure or CRC validation failed') from None

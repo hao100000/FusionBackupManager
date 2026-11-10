@@ -17,9 +17,10 @@ def collection(values, checkpoint=None):
 
 
 class FusionAdapter:
-    def __init__(self, app, fusion, pump=lambda: None, activity=None, cloud=None):
+    def __init__(self, app, fusion, pump=lambda: None, activity=None, cloud=None, cloud_native=False):
         self.app, self.fusion, self.pump = app, fusion, pump
         self.cloud = cloud
+        self.cloud_native = cloud_native
         self.activity = activity or (lambda event: None)
         self.trace = lambda event: None
         self._cancelled = lambda: False
@@ -199,6 +200,13 @@ class FusionAdapter:
                 raise RuntimeError('Design or dependency is open in Fusion. Close it manually; only saved cloud versions are backed up. Unsaved edits are excluded.')
         if getattr(data_file, 'isConfiguration', False) or getattr(data_file, 'isConfiguredDesign', False):
             raise RuntimeError('Configured designs require manual archive and restore validation')
+        if fmt == 'f3d' and self.cloud_native:
+            if self.cloud is None or item.reference_state != 'none':
+                raise RuntimeError('APS direct F3D is unavailable for this design')
+            self.cloud.export_native(item, path, self.checkpoint, lambda phase: self.report(phase, item, fmt))
+            if data_file.versionId != item.version_id:
+                raise RuntimeError('Cloud version changed during native download; output refused')
+            return
         if fmt == 'f3z':
             if self.cloud is None or item.reference_state != 'external':
                 raise RuntimeError('APS cloud F3Z is not enabled for this design')

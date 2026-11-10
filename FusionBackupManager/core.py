@@ -111,7 +111,7 @@ class Item:
 
 DEFAULTS = dict(backup_directory='', backup_scope='selected', project_ids=[],
                 export_fusion_archive=True, export_step_for_assemblies=True,
-                export_step=False, incremental=True, keep_versions=True, cloud_f3z=False, aps_client_id='')
+                export_step=False, incremental=True, keep_versions=True, cloud_f3z=False, cloud_f3d=False, aps_client_id='')
 
 
 class Store:
@@ -355,6 +355,9 @@ class Backup:
                         if fmt == 'f3z':
                             entry.update(archive_origin='aps_downloads', restore_tested=False,
                                          verification='bytes_sha256_and_zip_crc_structure_only; Fusion restore untested')
+                        if fmt == 'f3d' and getattr(self.adapter, 'cloud_native', False):
+                            entry.update(archive_origin='aps_storage', restore_tested=False,
+                                         verification='aps_version_lineage_storage_and_zip_crc; Fusion restore untested')
                         store.data['files'].append(entry)
                         self.report(result, 'recording', item, fmt)
                         store.save()

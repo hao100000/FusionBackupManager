@@ -171,6 +171,18 @@ class UITests(unittest.TestCase):
         self.ui.Validate().notify(args)
         self.assertFalse(args.areInputsValid)
 
+    def test_direct_f3d_option_requires_client_and_is_persisted(self):
+        self.inputs['cloud_f3d'] = NS(value=True)
+        args = NS(inputs=self.inputs)
+        self.ui.Validate().notify(args)
+        self.assertFalse(args.areInputsValid)
+        self.inputs['aps_client_id'].value = 'public-client-id'
+        self.ui.Validate().notify(args)
+        self.assertTrue(args.areInputsValid)
+        self.ui.Execute().notify(NS(command=NS(commandInputs=self.inputs)))
+        self.assertTrue(self.ui._pending[0]['cloud_f3d'])
+        self.assertFalse(self.ui._pending[0]['cloud_f3z'])
+
     def test_cloud_group_children_are_read_from_group_not_root(self):
         child_inputs=Inputs(cloud_f3z=NS(value=True),aps_client_id=NS(value='public-client-id'))
         self.inputs.pop('cloud_f3z'); self.inputs.pop('aps_client_id')

@@ -79,6 +79,18 @@ class AdapterTests(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         self.path = Path(self.temp.name) / 'output.f3d'
 
+    def test_direct_cloud_f3d_never_opens_a_fusion_document(self):
+        calls = []
+        def export_native(item, path, checkpoint, report):
+            calls.append(item.version_id)
+            path.write_bytes(b'native cloud bytes')
+        self.adapter.cloud = NS(export_native=export_native)
+        self.adapter.cloud_native = True
+        self.adapter.export(self.item, 'f3d', self.path)
+        self.assertEqual(calls, [self.item.version_id])
+        self.assertEqual(self.docs.opened, [])
+        self.assertEqual(self.path.read_bytes(), b'native cloud bytes')
+
     def test_export_owns_document_and_closes_without_save(self):
         self.adapter.export(self.item, 'f3d', self.path)
         document, visible = self.docs.opened[0]

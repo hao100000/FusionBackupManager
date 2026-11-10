@@ -68,8 +68,9 @@ class Created(adsk.core.CommandCreatedEventHandler):
                                ('export_step_for_assemblies', 'STEP for Assemblies'),
                                ('export_step', 'STEP for All Designs'), ('incremental', 'Skip Unchanged Files')]:
                 inputs.addBoolValueInput(key, label, True, '', saved[key])
-            group = inputs.addGroupCommandInput('aps_group', '外部参照のF3Z（APS・試験機能）')
+            group = inputs.addGroupCommandInput('aps_group', 'クラウド取得（APS・試験機能）')
             group.isExpanded = False
+            group.children.addBoolValueInput('cloud_f3d', '単体F3Dを直接取得（設計を開かない）', True, '', saved['cloud_f3d'])
             group.children.addBoolValueInput('cloud_f3z', 'クラウドAPIでF3Zを取得', True, '', saved['cloud_f3z'])
             group.children.addStringValueInput('aps_client_id', 'APS Client ID', saved['aps_client_id'])
             group.children.addTextBoxCommandInput('aps_notice', '',
@@ -106,8 +107,9 @@ class Validate(adsk.core.ValidateInputsEventHandler):
         scope = inputs.itemById('scope').selectedItem.index
         selected = any(x.isSelected for x in collection(inputs.itemById('projects').listItems))
         cloud = aps_inputs(inputs).itemById('cloud_f3z')
+        native = aps_inputs(inputs).itemById('cloud_f3d')
         client_id = aps_inputs(inputs).itemById('aps_client_id')
-        cloud_valid = not (cloud and cloud.value) or bool(client_id and valid_client_id(client_id.value.strip()) and inputs.itemById('export_fusion_archive').value)
+        cloud_valid = not ((cloud and cloud.value) or (native and native.value)) or bool(client_id and valid_client_id(client_id.value.strip()) and inputs.itemById('export_fusion_archive').value)
         args.areInputsValid = cloud_valid and bool(inputs.itemById('directory').value.strip()) and (scope != 1 or selected) and (
             inputs.itemById('export_fusion_archive').value or inputs.itemById('export_step').value)
 
@@ -132,10 +134,12 @@ class Execute(adsk.core.CommandEventHandler):
                 chosen[key] = inputs.itemById(key).value
             cloud = aps_inputs(inputs).itemById('cloud_f3z')
             client_id = aps_inputs(inputs).itemById('aps_client_id')
+            native = aps_inputs(inputs).itemById('cloud_f3d')
+            chosen['cloud_f3d'] = bool(native and native.value)
             chosen['cloud_f3z'] = bool(cloud and cloud.value)
             chosen['aps_client_id'] = client_id.value.strip() if client_id else ''
-            if chosen['cloud_f3z'] and (not chosen['export_fusion_archive'] or not valid_client_id(chosen['aps_client_id'])):
-                raise ValueError('APS F3Z requires Fusion Archive and an APS Client ID')
+            if (chosen['cloud_f3z'] or chosen['cloud_f3d']) and (not chosen['export_fusion_archive'] or not valid_client_id(chosen['aps_client_id'])):
+                raise ValueError('APS cloud downloads require Fusion Archive and an APS Client ID')
             atomic_json(_config, chosen)
             _pending = (chosen, selected)
         except Exception as exc:
@@ -185,10 +189,10 @@ class Launch(adsk.core.CustomEventHandler):
             if control:
                 control.isEnabled = False
             cloud = None
-            if chosen.get('cloud_f3z'):
+            if chosen.get('cloud_f3z') or chosen.get('cloud_f3d'):
                 cloud = Archives(Tokens(chosen.get('aps_client_id', ''),
                                         TokenStore(_config.parent / 'aps-tokens.json')))
-            adapter = FusionAdapter(app, adsk.fusion, adsk.doEvents, activity=activity, cloud=cloud)
+            adapter = FusionAdapter(app, adsk.fusion, adsk.doEvents, activity=activity, cloud=cloud, cloud_native=chosen.get('cloud_f3d', False))
             result = Backup(chosen['backup_directory'], adapter, chosen, update,
                             lambda: progress.wasCancelled, activity=activity).run(projects)
             progress.hide()
