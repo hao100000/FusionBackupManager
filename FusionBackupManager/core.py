@@ -161,8 +161,17 @@ class Store:
     def save(self):
         if self.path.exists():
             # Preserve the previous on-disk revision before replacing the current one.
-            old = json.loads(self.path.read_text(encoding='utf-8'))
-            atomic_json(self.root / 'manifest.previous.json', old)
+            # Copy the exact durable revision without parsing and serializing it again.
+            fd, temporary = tempfile.mkstemp(prefix='.manifest.previous.', suffix='.tmp', dir=self.root)
+            try:
+                with os.fdopen(fd, 'wb') as output, self.path.open('rb') as source:
+                    shutil.copyfileobj(source, output, 1024 * 1024)
+                    output.flush()
+                    os.fsync(output.fileno())
+                os.replace(temporary, self.root / 'manifest.previous.json')
+            finally:
+                if os.path.exists(temporary):
+                    os.unlink(temporary)
         atomic_json(self.path, self.data)
 
     def _allocate_name(self, parent, label, identity, directory=False, extension=''):
@@ -383,9 +392,16 @@ class Backup:
             try:
                 if 'store' in locals():
                     self.report(result, 'finalizing')
+                    entries_by_version = {}
+                    for entry in store.data['files']:
+                        if entry['format'] == 'f3d':
+                            entries_by_version.setdefault((entry['file_id'], entry['version_id']), []).append(entry)
+                    verified_references = {}
                     for ref in result['references']:
-                        ref['backed_up'] = any(e['file_id'] == ref['file_id'] and e['version_id'] == ref['version_id']
-                                              and e['format'] == 'f3d' and store.valid(e) for e in store.data['files'])
+                        key = (ref['file_id'], ref['version_id'])
+                        if key not in verified_references:
+                            verified_references[key] = any(store.valid(e) for e in entries_by_version.get(key, ()))
+                        ref['backed_up'] = verified_references[key]
                     store.data['runs'].append(result)
                     store.save()
                 atomic_json(self.root / 'last-result.json', result)

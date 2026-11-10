@@ -151,6 +151,26 @@ class BackupTests(unittest.TestCase):
             self.assertEqual(result['status'], 'FAILED')
             self.assertEqual(adapter.calls, [])
 
+    def test_repeated_references_are_hashed_once_at_finalization(self):
+        child = item(identity='child')
+        ref = dict(file_id=child.file_id, version_id=child.version_id, version=1)
+        parent = item(reference_state='external', references=[dict(ref) for _ in range(100)])
+        original = Store.valid
+        with patch.object(Store, 'valid', autospec=True, side_effect=original) as checked:
+            result, _ = self.run_backup([parent, child], settings={'export_step_for_assemblies': False})
+        self.assertEqual(len(result['references']), 100)
+        self.assertTrue(all(r['backed_up'] for r in result['references']))
+        self.assertEqual(checked.call_count, 1)
+
+    def test_previous_manifest_preserves_exact_durable_bytes(self):
+        store = Store(self.root)
+        store.save()
+        previous = store.path.read_bytes()
+        store.data['runs'].append({'status': 'TEST'})
+        store.save()
+        self.assertEqual((self.root / 'manifest.previous.json').read_bytes(), previous)
+        self.assertEqual(json.loads(store.path.read_text())['runs'][-1]['status'], 'TEST')
+
     def test_previous_manifest_is_retained(self):
         self.run_backup()
         self.assertTrue((self.root / 'manifest.previous.json').is_file())
