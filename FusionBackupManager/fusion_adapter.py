@@ -208,7 +208,7 @@ class FusionAdapter:
                 raise RuntimeError('Cloud version changed during native download; output refused')
             return
         if fmt == 'f3z':
-            if self.cloud is None or item.reference_state != 'external':
+            if self.cloud is None or item.reference_state not in ('external', 'unknown'):
                 raise RuntimeError('APS cloud F3Z is not enabled for this design')
             self.cloud.export(item, path, self.checkpoint, lambda phase: self.report(phase, item, fmt))
             if data_file.versionId != item.version_id:

@@ -79,6 +79,17 @@ class AdapterTests(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         self.path = Path(self.temp.name) / 'output.f3d'
 
+    def test_unknown_references_allow_cloud_f3z_without_opening_design(self):
+        self.item.reference_state = 'unknown'
+        calls = []
+        def archive(item, path, checkpoint, report):
+            calls.append(item.version_id)
+            path.write_bytes(b'cloud archive fixture')
+        self.adapter.cloud = NS(export=archive)
+        self.adapter.export(self.item, 'f3z', self.path)
+        self.assertEqual(calls, [self.item.version_id])
+        self.assertEqual(self.docs.opened, [])
+
     def test_direct_cloud_f3d_never_opens_a_fusion_document(self):
         calls = []
         def export_native(item, path, checkpoint, report):

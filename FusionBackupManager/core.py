@@ -241,7 +241,7 @@ def formats(item, settings):
         result.append('step')
     # Keep STEP if the optional cloud archive fails; it is committed first.
     if (settings.get('cloud_f3z') and settings['export_fusion_archive']
-            and item.reference_state == 'external'):
+            and item.reference_state in ('external', 'unknown')):
         result.append('f3z')
     return result
 

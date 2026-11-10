@@ -112,6 +112,13 @@ class BackupTests(unittest.TestCase):
         self.assertEqual(second['skipped'], 2)
         self.assertEqual(adapter.calls, [])
 
+    def test_unknown_references_use_cloud_archive_without_claiming_standalone(self):
+        uncertain = item(reference_state='unknown')
+        settings = dict(DEFAULTS, cloud_f3z=True, export_step_for_assemblies=False)
+        self.assertEqual(formats(uncertain, settings), ['f3z'])
+        settings['cloud_f3z'] = False
+        self.assertEqual(formats(uncertain, settings), [])
+
     def test_assemblies_with_all_outputs_disabled_are_skipped_not_failed(self):
         adapter = Adapter([item(reference_state='external')])
         result = Backup(self.root, adapter, settings={
