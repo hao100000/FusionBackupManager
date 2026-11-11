@@ -68,6 +68,18 @@ def staging_directory(parent, warning):
                     time.sleep(0.1 * (attempt + 1))
 
 
+def replace_metadata(source, target):
+    """Bounded retries for transient Windows sharing locks; never delete the target."""
+    for attempt, delay in enumerate((0.05, 0.1, 0.2, 0.4, 0)):
+        try:
+            os.replace(source, target)
+            return
+        except OSError as exc:
+            if attempt == 4 or getattr(exc, 'winerror', None) not in (5, 32, 33):
+                raise
+            time.sleep(delay)
+
+
 def atomic_json(path, data):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -77,7 +89,7 @@ def atomic_json(path, data):
             json.dump(data, stream, ensure_ascii=False, indent=2)
             stream.flush()
             os.fsync(stream.fileno())
-        os.replace(temp, path)
+        replace_metadata(temp, path)
     finally:
         if os.path.exists(temp):
             os.unlink(temp)
@@ -168,7 +180,7 @@ class Store:
                     shutil.copyfileobj(source, output, 1024 * 1024)
                     output.flush()
                     os.fsync(output.fileno())
-                os.replace(temporary, self.root / 'manifest.previous.json')
+                replace_metadata(temporary, self.root / 'manifest.previous.json')
             finally:
                 if os.path.exists(temporary):
                     os.unlink(temporary)

@@ -1,4 +1,4 @@
-# Fusion Backup Manager 1.1.8
+# Fusion Backup Manager 1.1.9
 
 Autodesk Fusion（Windows）の保存済みクラウドデータをローカルへ半自動バックアップする Python アドインです。通常のF3D・STEP保存には追加サービスの登録やpipパッケージは不要です。外部参照付き設計のF3Z自動取得を使う場合は、APSのアプリ登録・Client ID・ブラウザー認証が必要です。
 

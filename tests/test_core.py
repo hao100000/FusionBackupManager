@@ -494,3 +494,54 @@ class BackupTests(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class MetadataSharingLockTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(dir=os.environ.get('FBM_TEST_TMP'))
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.path = self.root/'manifest.json'
+        atomic_json(self.path, {'old': True})
+        self.original = self.path.read_bytes()
+
+    def sharing_error(self, code):
+        error = PermissionError('sharing lock')
+        error.winerror = code
+        return error
+
+    def test_transient_windows_locks_preserve_old_metadata_until_success(self):
+        real_replace = os.replace
+        calls = []
+        def replace(source, target):
+            calls.append(str(target))
+            if len(calls) <= 3:
+                self.assertEqual(self.path.read_bytes(), self.original)
+                raise self.sharing_error((5, 32, 33)[len(calls)-1])
+            return real_replace(source, target)
+        with patch('FusionBackupManager.core.os.replace', side_effect=replace), \
+                patch('FusionBackupManager.core.time.sleep') as sleep:
+            atomic_json(self.path, {'new': True})
+        self.assertEqual(json.loads(self.path.read_text()), {'new': True})
+        self.assertEqual(len(calls), 4)
+        self.assertEqual(sleep.call_count, 3)
+        self.assertEqual(list(self.root.glob('*.tmp')), [])
+
+    def test_permanent_lock_is_bounded_and_preserves_prior_json(self):
+        with patch('FusionBackupManager.core.os.replace', side_effect=self.sharing_error(5)) as replace, \
+                patch('FusionBackupManager.core.time.sleep') as sleep:
+            with self.assertRaises(PermissionError):
+                atomic_json(self.path, {'new': True})
+        self.assertEqual(replace.call_count, 5)
+        self.assertEqual(sum(c.args[0] for c in sleep.call_args_list), 0.75)
+        self.assertEqual(self.path.read_bytes(), self.original)
+        self.assertEqual(list(self.root.glob('*.tmp')), [])
+
+    def test_other_storage_errors_fail_immediately(self):
+        with patch('FusionBackupManager.core.os.replace', side_effect=OSError('disk full')) as replace, \
+                patch('FusionBackupManager.core.time.sleep') as sleep:
+            with self.assertRaises(OSError):
+                atomic_json(self.path, {'new': True})
+        self.assertEqual(replace.call_count, 1)
+        sleep.assert_not_called()
+        self.assertEqual(self.path.read_bytes(), self.original)
