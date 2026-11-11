@@ -277,6 +277,56 @@ class APSTests(unittest.TestCase):
         self.assertNotIn('SECRET',str(ctx.exception))
         self.assertEqual(ctx.exception.status,400)
 
+    def test_transport_errors_are_classified_and_redacted(self):
+        import socket
+        import ssl
+        cases = [(TimeoutError('SECRET'), 'timeout', True),
+                 (urllib.error.URLError(socket.gaierror('SECRET')), 'DNS', True),
+                 (ssl.SSLError('SECRET'), 'TLS', False),
+                 (ValueError('SECRET'), 'invalid JSON', False)]
+        for error, label, retryable in cases:
+            with self.subTest(label=label):
+                http = HTTP(Opener([error]))
+                with self.assertRaises(APSError) as caught:
+                    http.json('GET', API+'/data/v1/projects/p/jobs/j', token='SECRET')
+                self.assertIn(label, str(caught.exception))
+                self.assertNotIn('SECRET', str(caught.exception))
+                self.assertEqual(caught.exception.retryable, retryable)
+
+    def test_only_safe_get_network_failures_retry_with_bounded_attempts(self):
+        url = API+'/data/v1/projects/p/jobs/j'
+        opener = Opener([TimeoutError('SECRET'), ConnectionResetError('SECRET'), Response()])
+        client = Archives(self.tokens, HTTP(opener), sleep=lambda _: None)
+        client.request('GET', url, lambda: None)
+        self.assertEqual(len(opener.requests), 3)
+        opener = Opener([TimeoutError('SECRET')] * 3)
+        client = Archives(self.tokens, HTTP(opener), sleep=lambda _: None)
+        with self.assertRaises(APSError):
+            client.request('GET', url, lambda: None)
+        self.assertEqual(len(opener.requests), 3)
+        opener = Opener([TimeoutError('SECRET'), Response()])
+        client = Archives(self.tokens, HTTP(opener), sleep=lambda _: None)
+        with self.assertRaisesRegex(APSError, 'may have reached APS; not retried'):
+            client.request('POST', API+'/data/v1/projects/p/downloads', lambda: None, {})
+        self.assertEqual(len(opener.requests), 1)
+
+    def test_get_retry_preserves_cancel_and_refuses_invalid_response(self):
+        opener = Opener([TimeoutError('SECRET'), Response()])
+        client = Archives(self.tokens, HTTP(opener), sleep=lambda _: None)
+        calls = [0]
+        def checkpoint():
+            calls[0] += 1
+            if calls[0] >= 3:
+                raise Cancelled()
+        with self.assertRaises(Cancelled):
+            client.request('GET', API+'/data/v1/projects/p/jobs/j', checkpoint)
+        self.assertEqual(len(opener.requests), 1)
+        opener = Opener([Response(b'not JSON SECRET'), Response()])
+        client = Archives(self.tokens, HTTP(opener), sleep=lambda _: None)
+        with self.assertRaisesRegex(APSError, 'invalid JSON'):
+            client.request('GET', API+'/data/v1/projects/p/jobs/j', lambda: None)
+        self.assertEqual(len(opener.requests), 1)
+
     def test_http_storage_redirect_never_gets_bearer(self):
         opener=Opener([Response(b'',302,{'Location':'https://next.s3.amazonaws.com/data'}),
                        Response(b'abc',200,{'Content-Length':'3'})])

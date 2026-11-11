@@ -23,3 +23,26 @@ class ProgressTextTests(unittest.TestCase):
         for macro in ('%p', '%m', '%v'):
             self.assertNotIn(macro, text)
         self.assertIn('part％v name', text)
+
+
+class NativeProgressWritesTests(unittest.TestCase):
+    def test_repeated_metadata_events_do_not_rewrite_native_dialog(self):
+        from FusionBackupManager.progress import ProgressDisplay
+        class Dialog:
+            def __init__(self):
+                self.writes = []
+            def __setattr__(self, name, value):
+                if name != 'writes':
+                    self.writes.append((name, value))
+                object.__setattr__(self, name, value)
+        dialog = Dialog()
+        display = ProgressDisplay(dialog)
+        counts = dict(total=10, completed=0, total_known=True)
+        event = dict(phase='listing_files', project='P', folder='Parts', discovered=3)
+        for _ in range(1000):
+            display.update(counts, event, counters=True)
+        self.assertEqual(len(dialog.writes), 3)
+        display.update(dict(counts, completed=1), dict(event, file='new part'), counters=True)
+        self.assertEqual(dialog.progressValue, 1)
+        self.assertIn('new part', dialog.message)
+        self.assertEqual(len(dialog.writes), 5)

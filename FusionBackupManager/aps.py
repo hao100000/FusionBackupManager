@@ -8,6 +8,8 @@ import os
 from pathlib import Path
 import re
 import secrets
+import socket
+import ssl
 import time
 import urllib.error
 import urllib.parse
@@ -25,9 +27,10 @@ SCOPES = 'data:read data:create'
 
 class APSError(RuntimeError):
     """Messages intentionally exclude URLs, response bodies and credentials."""
-    def __init__(self, message, status=None):
+    def __init__(self, message, status=None, retryable=False):
         super().__init__(message)
         self.status = status
+        self.retryable = retryable
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -104,8 +107,22 @@ class HTTP:
                 return status, dict(response.headers), value
         except APSError:
             raise
-        except (OSError, ValueError, urllib.error.URLError):
-            raise APSError('APS request failed; check network or response format') from None
+        except (OSError, ValueError, urllib.error.URLError) as exc:
+            # Classify without logging exception text: it can contain signed URLs or tokens.
+            reason = exc.reason if isinstance(exc, urllib.error.URLError) else exc
+            if isinstance(reason, ssl.SSLError):
+                message, retryable = 'TLS verification or connection failure', False
+            elif isinstance(reason, (TimeoutError, socket.timeout)):
+                message, retryable = 'timeout', True
+            elif isinstance(reason, (ConnectionError, socket.gaierror)):
+                message, retryable = 'connection or DNS failure', True
+            elif isinstance(exc, (ValueError, UnicodeError)):
+                message, retryable = 'invalid JSON response', False
+            else:
+                message, retryable = 'network or response read failure', False
+            if method == 'POST':
+                message += '; request may have reached APS; not retried'
+            raise APSError('APS request failed (' + message + ')', retryable=retryable) from None
 
     def download(self, url, path, checkpoint, max_bytes=20 * 1024**3):
         """No bearer header is sent to storage hosts, including redirects."""
@@ -407,7 +424,8 @@ class Archives:
                     token = self.tokens.access(checkpoint, force=True)
                     refreshed = True
                     continue
-                if method != 'GET' or exc.status not in (429, 500, 502, 503, 504) or attempt == 2:
+                if (method != 'GET' or attempt == 2
+                        or not (exc.retryable or exc.status in (429, 500, 502, 503, 504))):
                     raise
                 for _ in range(10 * (attempt + 1)):
                     checkpoint()
@@ -456,7 +474,9 @@ class Archives:
                 raise APSError('APS returned an unexpected archive job')
             state = data.get('attributes', {}).get('status')
             if state not in ('queued', 'processing'):
-                raise APSError('APS archive job failed or returned an unsupported status')
+                # Never include arbitrary server text in logs.
+                safe_state = state if state in ('failed', 'cancelled', 'completed', 'complete', 'success') else 'unrecognized'
+                raise APSError('APS archive job failed or returned an unsupported status (' + safe_state + ')')
             for _ in range(20):
                 checkpoint()
                 self.sleep(0.1)

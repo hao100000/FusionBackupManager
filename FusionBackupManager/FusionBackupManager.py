@@ -7,7 +7,7 @@ import adsk.core
 import adsk.fusion
 from .core import Backup, DEFAULTS, atomic_json
 from .fusion_adapter import FusionAdapter, collection
-from .progress import progress_text
+from .progress import progress_text, ProgressDisplay
 from .aps import Archives, Tokens, TokenStore, valid_client_id
 
 VERSION = json.loads(Path(__file__).with_suffix('.manifest').read_text(encoding='utf-8'))['version']
@@ -173,16 +173,15 @@ class Launch(adsk.core.CustomEventHandler):
         progress.cancelButtonText = 'Stop Backup'
         counts = {}
         current_activity = dict(phase='preparing')
+        display = ProgressDisplay(progress)
         def activity(event):
             nonlocal current_activity
             current_activity = dict(event)
             counts.update(event.get('counts', {}))
-            progress.message = progress_text(counts, current_activity)
+            display.update(counts, current_activity)
         def update(result, name):
             counts.update(result)
-            progress.maximumValue = max(1, result['total']) if result.get('total_known') else max(1, result['completed'] + 1)
-            progress.progressValue = result['completed']
-            progress.message = progress_text(counts, current_activity)
+            display.update(counts, current_activity, counters=True)
             adsk.doEvents()
         try:
             progress.show('Fusion Backup', progress_text(counts, current_activity), 0, 1, 0)

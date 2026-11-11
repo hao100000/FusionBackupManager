@@ -27,6 +27,23 @@ PHASES = {
 }
 
 
+class ProgressDisplay:
+    """Skip redundant native UI writes; event tracing and cancellation stay untouched."""
+    def __init__(self, dialog):
+        self.dialog = dialog
+        self.values = {}
+
+    def update(self, counts, event, counters=False):
+        values = {'message': progress_text(counts, event)}
+        if counters:
+            values.update(maximumValue=max(1, counts['total']) if counts.get('total_known')
+                          else max(1, counts['completed'] + 1), progressValue=counts['completed'])
+        for name, value in values.items():
+            if self.values.get(name) != value:
+                setattr(self.dialog, name, value)
+                self.values[name] = value
+
+
 def progress_text(counts, event):
     def clean(value):
         # ProgressDialog interprets %p, %v and %m even inside cloud names.
