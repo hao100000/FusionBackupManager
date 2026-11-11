@@ -72,9 +72,10 @@ def download_url(url):
 
 
 class HTTP:
-    def __init__(self, opener=None, timeout=15):
+    def __init__(self, opener=None, timeout=15, download_timeout=30):
         self.opener = opener or urllib.request.build_opener(NoRedirect())
         self.timeout = timeout
+        self.download_timeout = download_timeout
 
     def json(self, method, url, token=None, body=None, form=False):
         url = api_url(url)
@@ -126,16 +127,19 @@ class HTTP:
 
     def download(self, url, path, checkpoint, max_bytes=20 * 1024**3):
         """No bearer header is sent to storage hosts, including redirects."""
+        # Source-file GETs can wait longer than small JSON API responses.
         for _ in range(5):
+            stage = 'connection'
             checkpoint()
             url = download_url(url)
             request = urllib.request.Request(url, headers={'Accept-Encoding': 'identity'})
             try:
                 try:
-                    response = self.opener.open(request, timeout=self.timeout)
+                    response = self.opener.open(request, timeout=self.download_timeout)
                 except urllib.error.HTTPError as exc:
                     response = exc
                 with response:
+                    stage = 'headers'
                     if response.code in (301, 302, 303, 307, 308):
                         url = urllib.parse.urljoin(url, response.headers.get('Location', ''))
                         continue
@@ -146,24 +150,41 @@ class HTTP:
                     if length is not None and (length <= 0 or length > max_bytes):
                         raise APSError('Archive size is outside the supported limit')
                     total = 0
+                    stage = 'local file creation'
                     with Path(path).open('xb') as output:
                         while True:
                             checkpoint()
+                            stage = 'response read'
                             block = response.read(256 * 1024)
                             if not block:
                                 break
                             total += len(block)
                             if total > max_bytes:
                                 raise APSError('Archive exceeded the supported size limit')
+                            stage = 'local write'
                             output.write(block)
+                        stage = 'local flush'
                     if not total or (length is not None and total != length):
                         raise APSError('Archive download was incomplete')
                     checkpoint()
+                    stage = 'response close'
                     return
             except APSError:
                 raise
-            except (OSError, ValueError, urllib.error.URLError):
-                raise APSError('Archive download failed; check network or local storage') from None
+            except (OSError, ValueError, urllib.error.URLError) as exc:
+                # Exception text may contain a signed URL: report only known categories.
+                reason = exc.reason if isinstance(exc, urllib.error.URLError) else exc
+                if stage.startswith('local'):
+                    category = 'local file already exists' if isinstance(exc, FileExistsError) else 'local storage error'
+                elif isinstance(reason, ssl.SSLError):
+                    category = 'TLS connection error'
+                elif isinstance(reason, (TimeoutError, socket.timeout)):
+                    category = 'network timeout'
+                elif isinstance(reason, (ConnectionError, socket.gaierror)):
+                    category = 'connection or DNS error'
+                else:
+                    category = 'network or response error'
+                raise APSError('Archive download failed (' + category + '; stage=' + stage + ')') from None
         raise APSError('Too many archive download redirects')
 
 

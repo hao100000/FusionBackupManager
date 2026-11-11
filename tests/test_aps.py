@@ -343,6 +343,36 @@ class APSTests(unittest.TestCase):
         with self.assertRaisesRegex(APSError,'incomplete'):
             HTTP(opener).download('https://bucket.s3.amazonaws.com/file',self.path,lambda:None)
 
+    def test_archive_timeout_is_separate_from_json_and_safe_to_log(self):
+        class TimedOpener(Opener):
+            def open(inner, request, timeout):
+                inner.timeout = timeout
+                return super().open(request, timeout)
+        opener = TimedOpener([TimeoutError('SIGNED-URL-SECRET')])
+        http = HTTP(opener)
+        self.assertEqual(http.timeout, 15)
+        with self.assertRaisesRegex(APSError, 'network timeout; stage=connection') as caught:
+            http.download('https://bucket.s3.amazonaws.com/file', self.path, lambda: None)
+        self.assertEqual(opener.timeout, 30)
+        self.assertNotIn('SECRET', str(caught.exception))
+        self.assertFalse(self.path.exists())
+
+    def test_archive_read_timeout_is_not_a_local_storage_error(self):
+        class SlowResponse(Response):
+            def read(inner, count):
+                raise TimeoutError('SIGNED-URL-SECRET')
+        with self.assertRaisesRegex(APSError, 'network timeout; stage=response read') as caught:
+            HTTP(Opener([SlowResponse()])).download(
+                'https://bucket.s3.amazonaws.com/file', self.path, lambda: None)
+        self.assertNotIn('SECRET', str(caught.exception))
+
+    def test_archive_local_failure_does_not_overwrite_existing_file(self):
+        self.path.write_bytes(b'original backup')
+        with self.assertRaisesRegex(APSError, 'local file already exists; stage=local file creation'):
+            HTTP(Opener([Response(b'new data')])).download(
+                'https://bucket.s3.amazonaws.com/file', self.path, lambda: None)
+        self.assertEqual(self.path.read_bytes(), b'original backup')
+
     def test_only_explicit_401_retries_no_network_post_retry(self):
         original=self.http.json
         attempts=[0]
