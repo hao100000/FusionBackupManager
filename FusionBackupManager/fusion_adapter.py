@@ -1,6 +1,12 @@
 """Read-only cloud access and local exports, called on Fusion's main thread."""
-from .core import Item, Cancelled
+import os
 from pathlib import Path
+from .core import Item, Cancelled, FusionRestartRequired
+
+
+# Five Fusion crashes occurred around the 1,024th local document export.
+LOCAL_DOCUMENT_LIMIT = 750
+_LOCAL_DOCUMENT_COUNT = f'FBM_LOCAL_DOCUMENT_COUNT_{os.getpid()}'
 
 
 def collection(values, checkpoint=None):
@@ -49,19 +55,22 @@ class FusionAdapter:
         return list(self.iter_items(projects, cancelled, warnings)), warnings
 
     def iter_items(self, projects, cancelled, warnings):
-        self._cancelled = cancelled
         projects = list(projects)
-        seen, folders_seen = set(), set()
-        discovered = 0
+        seen = set()
+        for index, project in enumerate(projects, 1):
+            yield from self.iter_project(project, cancelled, warnings.append, seen, index, len(projects))
+
+    def iter_project(self, project, cancelled, warning, seen, project_index, project_total):
+        self._cancelled = cancelled
+        folders_seen = set()
 
         def notice(phase, project, parts=(), file=''):
             self.notify(dict(phase=phase, project=project, folder='/'.join(parts) or 'プロジェクト直下',
-                             file=file, discovered=discovered, project_index=project_index,
-                             project_total=len(projects)))
+                             file=file, discovered=len(seen), project_index=project_index,
+                             project_total=project_total))
             self.checkpoint()
 
         def visit(data_file, project_name, folder_names):
-            nonlocal discovered
             pending = [data_file]
             while pending:
                 current = pending.pop()
@@ -107,52 +116,50 @@ class FusionAdapter:
                             item.reference_state = 'unknown'
                             item.warnings.append(item.location() + ': cannot fully inspect references: ' + str(exc))
                     seen.add(key)
-                    discovered += 1
                     yield item  # Save this file before requesting more cloud metadata.
                     pending.extend(reversed(children))
                 except Cancelled:
                     raise
                 except Exception as exc:
-                    warnings.append('File enumeration failed in ' + project_name + '/' + '/'.join(folder_names) + ': ' + str(exc))
+                    warning('File enumeration failed in ' + project_name + '/' + '/'.join(folder_names) + ': ' + str(exc))
 
-        for project_index, project in enumerate(projects, 1):
-            project_name = '(project ' + str(project_index) + ')'
+        project_name = '(project ' + str(project_index) + ')'
+        try:
+            project_name = project.name
+            notice('enumerating', project_name)
+            pending_folders = [(project.rootFolder, ())]
+        except Cancelled:
+            raise
+        except Exception as exc:
+            warning('Project listing failed in ' + project_name + ': ' + str(exc))
+            return
+        while pending_folders:
+            folder, names = pending_folders.pop()
+            notice('listing_files', project_name, names)
             try:
-                project_name = project.name
-                notice('enumerating', project_name)
-                pending_folders = [(project.rootFolder, ())]
+                folder_key = (project.id, folder.id)
+                if folder_key in folders_seen:
+                    warning('Repeated/cyclic folder skipped: ' + project_name + '/' + '/'.join(names))
+                    continue
+                folders_seen.add(folder_key)
+                files = folder.dataFiles
+                for data_file in collection(files, lambda: notice('listing_files', project_name, names)):
+                    yield from visit(data_file, project_name, names)
             except Cancelled:
                 raise
             except Exception as exc:
-                warnings.append('Project listing failed in ' + project_name + ': ' + str(exc))
-                continue
-            while pending_folders:
-                folder, names = pending_folders.pop()
-                notice('listing_files', project_name, names)
-                try:
-                    folder_key = (project.id, folder.id)
-                    if folder_key in folders_seen:
-                        warnings.append('Repeated/cyclic folder skipped: ' + project_name + '/' + '/'.join(names))
-                        continue
-                    folders_seen.add(folder_key)
-                    files = folder.dataFiles
-                    for data_file in collection(files, lambda: notice('listing_files', project_name, names)):
-                        yield from visit(data_file, project_name, names)
-                except Cancelled:
-                    raise
-                except Exception as exc:
-                    warnings.append('Folder file listing failed in ' + project_name + '/' + '/'.join(names) + ': ' + str(exc))
-                notice('listing_folders', project_name, names)
-                try:
-                    children = []
-                    for child in collection(folder.dataFolders, lambda: notice('listing_folders', project_name, names)):
-                        self.checkpoint()
-                        children.append((child, names + (child.name,)))
-                    pending_folders.extend(reversed(children))
-                except Cancelled:
-                    raise
-                except Exception as exc:
-                    warnings.append('Subfolder listing failed in ' + project_name + '/' + '/'.join(names) + ': ' + str(exc))
+                warning('Folder file listing failed in ' + project_name + '/' + '/'.join(names) + ': ' + str(exc))
+            notice('listing_folders', project_name, names)
+            try:
+                children = []
+                for child in collection(folder.dataFolders, lambda: notice('listing_folders', project_name, names)):
+                    self.checkpoint()
+                    children.append((child, names + (child.name,)))
+                pending_folders.extend(reversed(children))
+            except Cancelled:
+                raise
+            except Exception as exc:
+                warning('Subfolder listing failed in ' + project_name + '/' + '/'.join(names) + ': ' + str(exc))
 
     def export(self, item, fmt, path):
         data_file = item.source
@@ -214,11 +221,18 @@ class FusionAdapter:
             if data_file.versionId != item.version_id:
                 raise RuntimeError('Cloud version changed during archive download; output refused')
             return
+        # Keep the count across backup runs and add-in reloads in this process.
+        local_document_count = int(os.environ.get(_LOCAL_DOCUMENT_COUNT, '0'))
+        if local_document_count >= LOCAL_DOCUMENT_LIMIT:
+            raise FusionRestartRequired(
+                f'Fusion で設計を開く処理がこの起動中に {LOCAL_DOCUMENT_LIMIT} 回に達しました。'
+                'Fusion を終了して起動し直し、同じ保存先で Skip Unchanged Files を有効にして再実行してください。')
         original = self.app.activeDocument
         document = None
         owned = False
         try:
             self.report('opening', item, fmt)
+            os.environ[_LOCAL_DOCUMENT_COUNT] = str(local_document_count + 1)
             document = self.app.documents.open(data_file, False)
             if document is None:
                 raise RuntimeError('Fusion could not open saved cloud version')
@@ -250,6 +264,10 @@ class FusionAdapter:
                 self.report('closing', item, fmt)
                 if not document.close(False):
                     raise RuntimeError('Could not close backup-owned document without saving; inspect Fusion')
+                self.trace(dict(phase='document_closed', project=item.project_name,
+                                file=item.name, format=fmt))
             if original and original.isValid and self.app.activeDocument != original:
+                self.trace(dict(phase='restoring_active_document', project=item.project_name,
+                                file=item.name, format=fmt))
                 if not original.activate():
                     raise RuntimeError('Could not restore original active document; inspect Fusion')

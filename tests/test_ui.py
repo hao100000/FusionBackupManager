@@ -72,6 +72,40 @@ class UITests(unittest.TestCase):
         self.ui.Execute().notify(args)
         self.assertTrue(args.executeFailed)
         self.assertIsNone(self.ui._pending)
+
+    def test_all_projects_uses_live_list_from_the_same_hub_for_both_passes(self):
+        from test_project_resume import ProjectAdapter, projects
+
+        initial = projects('A')
+        refreshed = projects('AB')
+
+        class Hub:
+            id = 'hub'
+            reads = 0
+
+            @property
+            def dataProjects(self):
+                self.reads += 1
+                entries = [None, *initial] if self.reads == 1 else refreshed
+                return Collection(entries)
+
+        hub = Hub()
+        self.app.data.activeHub = hub
+        progress = NS(wasCancelled=False, show=lambda *args: None, hide=lambda: None)
+        reports = []
+        self.app.userInterface = NS(allToolbarPanels=NS(itemById=lambda _: None),
+                                    createProgressDialog=lambda: progress,
+                                    messageBox=lambda message, *args: reports.append(message))
+        sys.modules['adsk'].doEvents = lambda: None
+        self.ui._queued = (dict(backup_directory=self.temp.name, backup_scope='all', incremental=True), initial)
+        adapter = ProjectAdapter()
+        with patch.object(self.ui, 'FusionAdapter', return_value=adapter):
+            self.ui.Launch().notify(NS())
+        self.assertEqual(hub.reads, 2)
+        self.assertEqual(adapter.visits, ['A', 'A', 'B'])
+        checkpoint = Path(self.temp.name) / '.backup-resume.json'
+        self.assertIn('"hub_id": "hub"', checkpoint.read_text(encoding='utf-8'))
+        self.assertIn('status: SUCCESS', reports[-1])
         self.assertFalse(self.ui._config.exists())
 
     def test_no_current_project_fails_safely(self):

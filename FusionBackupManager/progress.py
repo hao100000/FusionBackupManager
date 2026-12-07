@@ -50,6 +50,9 @@ def progress_text(counts, event):
         return str(value or '—').replace('\r', ' ').replace('\n', ' ').replace('%', '％')
     phase = event.get('phase', 'preparing')
     heading = PHASES.get(phase, phase)
+    scan = {'initial': '初回走査', 'difference': '全体差分確認'}.get(counts.get('scan_phase'))
+    if scan:
+        heading = scan + ' ／ ' + heading
     if phase in ('enumerating', 'references', 'listing_files', 'listing_folders', 'file_metadata') and 'discovered' in event:
         heading += f" ／ 発見済み {event['discovered']} 件（総数を確認中）"
     lines = [heading, 'プロジェクト: ' + clean(event.get('project')),

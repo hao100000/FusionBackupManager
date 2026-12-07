@@ -95,6 +95,42 @@ def atomic_json(path, data):
             os.unlink(temp)
 
 
+@contextmanager
+def backup_lock(root):
+    # Keep the guard inode in place so all processes lock the same file.
+    guard = root / '.backup-guard'
+    marker = root / '.backup.lock'
+    signature = 'FBM guarded lock v1\n'
+    with guard.open('a+b') as stream:
+        stream.seek(0)
+        try:
+            if os.name == 'nt':
+                import msvcrt
+                msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(stream.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            raise FileExistsError('Backup destination is locked: ' + str(root)) from exc
+        if marker.is_file():
+            with marker.open('rb') as owner:
+                stale = owner.read(len(signature)) == signature.encode('ascii')
+            if stale:
+                marker.unlink()
+        fd, temporary = tempfile.mkstemp(prefix='.backup-owner-', dir=root)
+        try:
+            with os.fdopen(fd, 'w', encoding='utf-8', newline='\n') as owner:
+                owner.write(signature + f'pid={os.getpid()} started={now()}')
+            (os.rename if os.name == 'nt' else os.link)(temporary, marker)
+        finally:
+            if os.path.exists(temporary):
+                os.unlink(temporary)
+        try:
+            yield
+        finally:
+            marker.unlink()
+
+
 @dataclass
 class Item:
     file_id: str
@@ -207,7 +243,8 @@ class Store:
             key = candidate.as_posix().casefold()
             # Metadata names are reserved even before they exist on disk.
             reserved = parent == Path('.') and candidate.name.casefold() in {
-                'logs', 'manifest.json', 'manifest.previous.json', 'last-result.json', '.backup.lock'}
+                'logs', 'manifest.json', 'manifest.previous.json', 'last-result.json', '.backup.lock',
+                '.backup-guard', '.backup-resume.json'}
             if not reserved and key not in names and candidate.name.casefold() not in occupied:
                 names[key] = dict(path=candidate.as_posix(), identity=identity, directory=directory)
                 return candidate
@@ -262,6 +299,182 @@ class Cancelled(Exception):
     pass
 
 
+class FusionRestartRequired(Exception):
+    """Pause before another local export can open a Fusion document."""
+
+
+class ProjectScan:
+    def __init__(self, backup, result):
+        self.backup = backup
+        self.result = result
+        self.path = backup.root / '.backup-resume.json'
+        settings = {key: backup.settings[key] for key in (
+            'backup_scope', 'incremental', 'export_fusion_archive', 'export_step_for_assemblies',
+            'export_step', 'keep_versions', 'cloud_f3z', 'cloud_f3d')}
+        settings['hub_id'] = backup.settings.get('hub_id')
+        self.state = dict(schema_version=1, settings=settings, phase='initial', current=None,
+                          known=[], attempted=[], issues={}, manual={}, listing=[])
+        self.pending_manual = {}
+        self.resumed = False
+        if self.path.exists():
+            try:
+                saved = json.loads(self.path.read_text(encoding='utf-8'))
+                self.validate(saved)
+                if saved['settings'] == settings and saved['phase'] != 'complete':
+                    self.state = saved
+                    self.resumed = True
+                elif saved['settings'] != settings:
+                    backup.log('SCAN checkpoint settings changed; starting a new scan')
+            except (ValueError, TypeError, KeyError) as exc:
+                message = 'Invalid backup resume checkpoint; starting a full scan: ' + str(exc)
+                result['warnings'].append(message)
+                backup.log('WARNING ' + message)
+        self.save()
+
+    @staticmethod
+    def validate(state):
+        def ids(values):
+            return (isinstance(values, list)
+                    and all(isinstance(value, str) and value for value in values)
+                    and len(set(values)) == len(values))
+
+        if (not isinstance(state, dict) or state['schema_version'] != 1
+                or state['phase'] not in ('initial', 'difference', 'complete')
+                or not isinstance(state['settings'], dict) or not isinstance(state['issues'], dict)
+                or not isinstance(state['manual'], dict)
+                or not isinstance(state['listing'], list)
+                or not all(isinstance(message, str) for message in state['listing'])
+                or not all(isinstance(entry, dict)
+                           and all(isinstance(entry.get(key), str)
+                                   for key in ('file_id', 'version_id', 'location', 'reason'))
+                           for entry in state['manual'].values())
+                or not ids(state['known']) or not ids(state['attempted'])
+                or not set(state['attempted']).issubset(state['known'])
+                or (state['current'] is not None and
+                    (state['current'] not in state['known'] or state['current'] in state['attempted']))
+                or not all(isinstance(issue, dict)
+                           and issue.get('kind') in ('output', 'enumeration', 'project')
+                           and issue.get('project_id') in state['known']
+                           and isinstance(issue.get('message'), str)
+                           and (issue['kind'] != 'output'
+                                or all(isinstance(issue.get(key), str)
+                                       for key in ('file_id', 'version_id', 'format')))
+                           for issue in state['issues'].values())):
+            raise ValueError('Invalid resume checkpoint schema')
+
+    def save(self):
+        atomic_json(self.path, self.state)
+
+    def issue(self, kind, project_id, identity, message, **details):
+        key = json.dumps([kind, *identity], ensure_ascii=False)
+        value = dict(kind=kind, project_id=project_id, message=message, **details)
+        if self.state['issues'].get(key) != value:
+            self.state['issues'][key] = value
+            self.save()
+        self.backup.log('SCAN ' + kind + ' ' + message)
+        return key
+
+    def output(self, item, fmt, error=None):
+        identity = (*item.key(), fmt)
+        if error is not None:
+            label = item.location() + (f' [{fmt.upper()}]' if fmt else '')
+            self.issue('output', self.state['current'], identity, label + ': ' + str(error),
+                       file_id=item.file_id, version_id=item.version_id, format=fmt)
+        elif self.state['issues'].pop(json.dumps(['output', *identity], ensure_ascii=False), None):
+            self.save()
+
+    def items(self, projects, refresh):
+        if self.state['phase'] == 'initial':
+            yield from self.phase(projects)
+            self.state.update(phase='difference', attempted=[])
+            self.save()
+        yield from self.phase(refresh or projects)
+
+    def phase(self, projects):
+        state, backup = self.state, self.backup
+        self.result['scan_phase'] = state['phase']
+        backup.progress(self.result, '')
+        if backup.cancelled():
+            raise Cancelled()
+        if callable(projects):
+            listing = []
+            try:
+                projects = projects(listing.append)
+            finally:
+                if listing:
+                    state['listing'] = list(dict.fromkeys(state['listing'] + listing))
+                    for message in listing:
+                        backup.log('SCAN project listing ' + message)
+                    self.save()
+            if not listing:
+                state['listing'] = []
+        available = {project.id: project for project in projects}
+        state['known'].extend(project_id for project_id in available if project_id not in state['known'])
+        self.save()
+        current = state['current']
+        order = list(available)
+        if current in available:
+            order.remove(current)
+            order.insert(0, current)
+        pending = [project_id for project_id in order if project_id not in state['attempted']]
+        backup.log(f"SCAN phase={state['phase']} resumed={self.resumed} first={pending[0] if pending else '-'}")
+        for project_id in state['known']:
+            key = json.dumps(['project', project_id], ensure_ascii=False)
+            if project_id not in available:
+                self.issue('project', project_id, (project_id,), 'Project unavailable: ' + project_id)
+            else:
+                state['issues'].pop(key, None)
+        # An unavailable project stays unresolved, even though other projects can proceed.
+        if current not in available:
+            state['current'] = None
+        self.save()
+        seen = set()
+        for index, project_id in enumerate(pending, 1):
+            if backup.cancelled():
+                raise Cancelled()
+            state['current'] = project_id
+            self.save()
+            project = available[project_id]
+            backup.log(f"SCAN project phase={state['phase']} id={project_id}")
+            previous = {key for key, issue in state['issues'].items()
+                        if issue['kind'] == 'enumeration' and issue['project_id'] == project_id}
+            def warning(message):
+                key = self.issue('enumeration', project_id, (project_id, message), message)
+                previous.discard(key)
+            items = backup.adapter.iter_project(project, backup.cancelled, warning, seen, index, len(pending))
+            for item in items:
+                for message in item.warnings:
+                    warning(message)
+                yield item
+            if backup.cancelled():
+                raise Cancelled()
+            state['manual'] = self.manual_entries()
+            self.pending_manual.clear()
+            for key in previous:
+                del state['issues'][key]
+            state['attempted'].append(project_id)
+            state['current'] = None
+            self.save()
+
+    def summarize(self):
+        issues = list(self.state['issues'].values())
+        issues.extend(dict(kind='project', project_id=None, message=message) for message in self.state['listing'])
+        self.result.update(scan_phase=self.state['phase'], unresolved=issues)
+        self.result['failed'] = len({(issue['file_id'], issue['version_id'])
+                                     for issue in issues if issue['kind'] == 'output'})
+        self.result['errors'].extend(issue['message'] for issue in issues)
+        self.result['manual'] = list(self.manual_entries().values())
+
+    def manual_entries(self):
+        manual = dict(self.state['manual'])
+        for key, entry in self.pending_manual.items():
+            if entry is None:
+                manual.pop(key, None)
+            else:
+                manual[key] = entry
+        return manual
+
+
 class Backup:
     def __init__(self, root, adapter, settings=None, progress=None, cancelled=None, activity=None):
         self.root = Path(root).resolve()
@@ -278,16 +491,54 @@ class Backup:
                            counts={k: result[k] for k in ('total', 'total_known', 'completed', 'exported', 'skipped', 'failed')}))
         self.progress(result, item.name if item else '')
 
-    def run(self, projects):
+    def export(self, store, result, item, fmt):
+        target = store.destination(item, fmt)
+        # Export into an isolated sibling directory, with the real extension.
+        def cleanup_warning(message):
+            result['warnings'].append(message)
+            self.log('WARNING ' + message)
+        with staging_directory(target.parent, cleanup_warning) as temporary:
+            temp = temporary / ('payload.' + fmt)
+            self.report(result, 'exporting', item, fmt)
+            if self.cancelled():
+                raise Cancelled()
+            self.adapter.export(item, fmt, temp)
+            self.report(result, 'verifying', item, fmt)
+            size, digest = fingerprint(temp)
+            self.report(result, 'publishing', item, fmt)
+            if fmt == 'f3z' and self.cancelled():
+                raise Cancelled()
+            publish(temp, target)
+        entry = dict(item.metadata(), local_path=target.relative_to(self.root).as_posix(),
+                     format=fmt, size=size, sha256=digest, status='verified',
+                     verification='bytes_sha256_only; Fusion restore untested', backed_up_at=now())
+        if fmt == 'f3z':
+            entry.update(archive_origin='aps_downloads', restore_tested=False,
+                         verification='bytes_sha256_and_zip_crc_structure_only; Fusion restore untested')
+        if fmt == 'f3d' and getattr(self.adapter, 'cloud_native', False):
+            entry.update(archive_origin='aps_storage', restore_tested=False,
+                         verification='aps_version_lineage_storage_and_zip_crc; Fusion restore untested')
+        store.data['files'].append(entry)
+        try:
+            self.report(result, 'recording', item, fmt)
+            store.save()
+        except Exception:
+            store.data['files'].pop()
+            raise
+        return entry
+
+    def run(self, projects, refresh_projects=None):
         self.root.mkdir(parents=True, exist_ok=True)
-        lock = self.root / '.backup.lock'
-        # Exclusive local lock; a stale lock must be inspected manually.
-        with lock.open('x', encoding='utf-8') as stream:
-            stream.write(f'pid={os.getpid()} started={now()}')
+        with backup_lock(self.root):
+            return self._run(projects, refresh_projects)
+
+    def _run(self, projects, refresh_projects):
         result = dict(started=now(), ended=None, status='FAILED', total=0, total_known=False, completed=0,
                       exported=0, skipped=0, failed=0, manual=[], warnings=[], errors=[], references=[])
         log_dir = self.root / 'logs'
         log = None
+        scan = None
+        scan_finished = False
         try:
             log_dir.mkdir(exist_ok=True)
             log_path = log_dir / (datetime.now().strftime('%Y-%m-%d_%H%M%S') + '_' + uuid.uuid4().hex[:8] + '.log')
@@ -302,7 +553,12 @@ class Backup:
                 set_trace(lambda event: self.log('ACTIVITY ' + json.dumps(event, ensure_ascii=False)))
             stream = getattr(self.adapter, 'iter_items', None)
             streaming = callable(stream)
-            if streaming:
+            if self.settings['backup_scope'] == 'all' and self.settings['incremental']:
+                scan = ProjectScan(self, result)
+                streaming = True
+                source = projects if callable(projects) else tuple(projects)
+                items = scan.items(source, refresh_projects)
+            elif streaming:
                 items = stream(projects, self.cancelled, result['warnings'])
             else:
                 items, warnings = self.adapter.enumerate(projects, self.cancelled)
@@ -318,72 +574,68 @@ class Backup:
                     result['references'].append(dict(source_file_id=item.file_id, source_version_id=item.version_id, **ref))
                 self.report(result, 'checking', item)
                 self.log('FILE ' + json.dumps(item.metadata(), ensure_ascii=False))
-                result['warnings'].extend(item.warnings)
+                if not scan:
+                    result['warnings'].extend(item.warnings)
                 if item.extension in ('f3d', 'f3z') and not self.settings['export_fusion_archive']:
                     result['warnings'].append(item.location() + ': native archive disabled; STEP preserves shape only')
                 manual_entry = None
                 if item.reference_state != 'none':
-                    result['manual'].append(dict(file_id=item.file_id, version_id=item.version_id,
-                                                  location=item.location(), reason='Manual F3Z export and restore test required; references=' + item.reference_state))
-                    manual_entry = result['manual'][-1]
+                    manual_entry = dict(file_id=item.file_id, version_id=item.version_id,
+                                        location=item.location(), reason='Manual F3Z export and restore test required; references=' + item.reference_state)
+                if scan:
+                    key = json.dumps(item.key(), ensure_ascii=False)
+                    if manual_entry is not None or key in scan.state['manual']:
+                        scan.pending_manual[key] = manual_entry
+                elif manual_entry is not None:
+                    result['manual'].append(manual_entry)
                 changed = False
                 file_failed = False
+                def record_failure(fmt, exc):
+                    result['failed'] += 1
+                    if scan:
+                        scan.output(item, fmt, exc)
+                    else:
+                        result['errors'].append(item.location() + ': ' + str(exc))
+                        self.log('ERROR ' + result['errors'][-1])
+
                 try:
                     wanted = formats(item, self.settings)
-                    if not wanted:
-                        # A format can be intentionally disabled for external-reference
-                        # assemblies. Record that as a skip; manual F3Z guidance was
-                        # already added above when references were detected.
-                        self.log('SKIP no export format enabled')
-                        self.report(result, 'skipped', item)
-                    for fmt in wanted:
-                        self.report(result, 'checking', item, fmt)
-                        if self.cancelled():
-                            raise Cancelled()
+                except ValueError as exc:
+                    wanted = []
+                    file_failed = True
+                    record_failure('', exc)
+                if not wanted and not file_failed:
+                    self.log('SKIP no export format enabled')
+                    self.report(result, 'skipped', item)
+                for fmt in wanted:
+                    self.report(result, 'checking', item, fmt)
+                    if self.cancelled():
+                        raise Cancelled()
+                    try:
                         if self.settings['incremental'] and store.current(item, fmt):
                             self.log('SKIP verified ' + fmt)
                             self.report(result, 'skipped', item, fmt)
-                            continue
-                        target = store.destination(item, fmt)
-                        # Export into an isolated sibling directory, with the real extension.
-                        def cleanup_warning(message):
-                            result['warnings'].append(message)
-                            self.log('WARNING ' + message)
-                        with staging_directory(target.parent, cleanup_warning) as temporary:
-                            temp = temporary / ('payload.' + fmt)
-                            self.report(result, 'exporting', item, fmt)
-                            if self.cancelled():
-                                raise Cancelled()
-                            self.adapter.export(item, fmt, temp)
-                            self.report(result, 'verifying', item, fmt)
-                            size, digest = fingerprint(temp)
-                            self.report(result, 'publishing', item, fmt)
-                            if fmt == 'f3z' and self.cancelled():
-                                raise Cancelled()
-                            publish(temp, target)
-                        entry = dict(item.metadata(), local_path=target.relative_to(self.root).as_posix(),
-                                     format=fmt, size=size, sha256=digest, status='verified',
-                                     verification='bytes_sha256_only; Fusion restore untested', backed_up_at=now())
-                        if fmt == 'f3z':
-                            entry.update(archive_origin='aps_downloads', restore_tested=False,
-                                         verification='bytes_sha256_and_zip_crc_structure_only; Fusion restore untested')
-                        if fmt == 'f3d' and getattr(self.adapter, 'cloud_native', False):
-                            entry.update(archive_origin='aps_storage', restore_tested=False,
-                                         verification='aps_version_lineage_storage_and_zip_crc; Fusion restore untested')
-                        store.data['files'].append(entry)
-                        self.report(result, 'recording', item, fmt)
-                        store.save()
+                            entry = None
+                        else:
+                            entry = self.export(store, result, item, fmt)
+                    except (Cancelled, FusionRestartRequired):
+                        raise
+                    except Exception as exc:
+                        if not file_failed:
+                            record_failure(fmt, exc)
+                        elif scan:
+                            scan.output(item, fmt, exc)
+                        file_failed = True
+                        if not scan:
+                            break
+                        continue
+                    if scan:
+                        scan.output(item, fmt)
+                    if entry:
                         if not changed:
                             result['exported'] += 1
                         changed = True
                         self.log('EXPORTED ' + entry['local_path'])
-                except Cancelled:
-                    raise
-                except Exception as exc:
-                    file_failed = True
-                    result['failed'] += 1
-                    result['errors'].append(item.location() + ': ' + str(exc))
-                    self.log('ERROR ' + result['errors'][-1])
                 if manual_entry is not None and store.current(item, 'f3z'):
                     manual_entry['reason'] = 'F3Z downloaded; manual Fusion restore test required'
                 if not changed and not file_failed:
@@ -395,8 +647,13 @@ class Backup:
             result['total_known'] = True
             if self.cancelled():
                 raise Cancelled()
-            result['status'] = ('FAILED' if result['failed'] and result['failed'] == result['total']
+            scan_finished = scan is not None
+            result['status'] = ('FAILED' if result['failed'] and result['failed'] == result['total'] and not scan
                                 else 'PARTIAL' if result['failed'] or result['manual'] or result['warnings'] else 'SUCCESS')
+        except FusionRestartRequired as exc:
+            result['status'] = 'RESTART_REQUIRED'
+            result['restart_reason'] = str(exc)
+            self.log('PAUSE ' + str(exc))
         except Cancelled:
             result['status'] = 'CANCELLED'
         except Exception as exc:
@@ -405,6 +662,12 @@ class Backup:
         finally:
             result['ended'] = now()
             try:
+                if scan:
+                    scan.summarize()
+                    if scan_finished:
+                        result['scan_phase'] = 'complete'
+                        result['status'] = ('PARTIAL' if result['unresolved'] or result['manual'] or result['warnings']
+                                            else 'SUCCESS')
                 if 'store' in locals():
                     self.report(result, 'finalizing')
                     entries_by_version = {}
@@ -420,6 +683,9 @@ class Backup:
                     store.data['runs'].append(result)
                     store.save()
                 atomic_json(self.root / 'last-result.json', result)
+                if scan_finished:
+                    scan.state.update(phase='complete')
+                    scan.save()
                 if log:
                     self.log('END ' + json.dumps(result, ensure_ascii=False))
             except Exception as exc:
@@ -438,7 +704,6 @@ class Backup:
                     self.adapter.set_trace(None)
                 if log:
                     log.close()
-                lock.unlink()
         return result
 
 

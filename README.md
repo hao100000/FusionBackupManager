@@ -1,4 +1,4 @@
-# Fusion Backup Manager 1.1.9
+# Fusion Backup Manager 1.12
 
 Autodesk Fusion（Windows）の保存済みクラウドデータをローカルへ半自動バックアップする Python アドインです。通常のF3D・STEP保存には追加サービスの登録やpipパッケージは不要です。外部参照付き設計のF3Z自動取得を使う場合は、APSのアプリ登録・Client ID・ブラウザー認証が必要です。
 
@@ -75,6 +75,8 @@ Fusion 内では同梱 Python を使います。外部 Python のインストー
 4. Output Directory に絶対パスを指定するか Browse で選択します。`C:\FusionBackups` のような短いパスを推奨します。OneDrive 等のローカル同期フォルダも指定できますが、クラウドへの同期完了は本アドインの検証対象外です。保存先は既存バックアップ専用のフォルダにします。
 5. 通常は Fusion Archive、STEP for Assemblies、Skip Unchanged Files を有効にして Start Backup を押します。STEP for All Designs は任意です。旧版の保持は常に有効です。
 6. Stop Backup で処理の区切りに中断できます。Fusion の単一 API 呼び出し中は完了まで待つことがあります。完了済みファイルは残ります。
+
+Fusion で設計を開くローカル出力は、Fusion を起動してから通算750回で区切ります。結果が `RESTART_REQUIRED` の場合は、Fusion を終了して起動し直し、同じ保存先で **Skip Unchanged Files** を有効にして再実行してください。検証済みの出力をスキップして続行します。APS 経由で出力するファイルはこの回数に含みません。
 7. 結果とログを確認します。手動 F3Z が必要な設計はファイル名を含む Fusion 上の場所を表示します。画面では件数を制限しており、全件は `last-result.json` とログにあります。結果表示後にフォルダやログを開く確認は表示しません。
 
 バックアップ先の変更は次回起動時に Output Directory を変更します。設定は `%APPDATA%\FusionBackupManager\settings.json` に保存されます。プロジェクトの選択は ID で記録します。Hub を変えた後は選択を見直してください。
@@ -88,9 +90,10 @@ Fusion 内では同梱 Python を使います。外部 Python のインストー
 * 初回は列挙時点の最新版のみを保存します。以降は実行時に見つかった新バージョンを蓄積します。外部参照は参照 API が返した版を個別に処理します。過去の全バージョンを遡る機能はありません。
 * クラウド上の削除や名前変更に合わせてローカルデータを削除しません。破損したローカルファイルも上書きせず残し、修復出力を別名で追加します。そのため検証ツールは過去の破損記録を引き続き報告する場合があります。
 * 一時ディレクトリへの出力 → 存在・非ゼロサイズ・SHA-256 → 上書きしない公開 → マニフェスト更新の順です。マニフェストは一時ファイルと `os.replace` で更新し、前の版を `manifest.previous.json` に残します。
-* 保存先ごとに `.backup.lock` を使い、同時実行を防ぎます。異常終了時の解除方法は TESTING.md に記載しています。ネットワーク共有や異なる PC からの同期経由の排他は保証しません。
+* **All Projects** と **Skip Unchanged Files** が有効な場合、同じ保存先・Hub・出力設定で再実行すると、中断したプロジェクトの先頭から走査を再開します。最初の一巡後に最新のプロジェクト一覧で全体差分を1回確認し、この確認も中断箇所から再開できます。未解決の出力・列挙・アクセス失敗は `last-result.json` の `unresolved` に残ります。再開状態がない保存先では全体を走査します。
+* 保存先ごとの `.backup-guard` と `.backup.lock` で同時実行を防ぎます。v1.12 以降が異常終了した場合は、次の実行でロックを回復します。旧版のロックは TESTING.md の手順を参照してください。ネットワーク共有や異なる PC からの同期経由の排他は保証しません。
 
-出力は、プロジェクト別フォルダ、`manifest.json`（履歴・参照情報・実行結果）、`manifest.previous.json`、`last-result.json`、実行ごとの `logs/*.log` です。
+出力は、プロジェクト別フォルダ、`manifest.json`（履歴・参照情報・実行結果）、`manifest.previous.json`、`last-result.json`、実行ごとの `logs/*.log` です。全プロジェクトの差分バックアップでは `.backup-resume.json` に走査位置を記録します。
 
 ## 外部参照と API の制約
 

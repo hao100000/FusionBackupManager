@@ -3,7 +3,9 @@ import os
 from types import SimpleNamespace as NS
 import tempfile
 import unittest
-from FusionBackupManager.core import Cancelled
+from unittest.mock import patch
+from FusionBackupManager.core import Cancelled, FusionRestartRequired
+from FusionBackupManager import fusion_adapter
 from FusionBackupManager.fusion_adapter import FusionAdapter
 
 
@@ -78,6 +80,19 @@ class AdapterTests(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory(dir=os.environ.get('FBM_TEST_TMP'))
         self.addCleanup(self.temp.cleanup)
         self.path = Path(self.temp.name) / 'output.f3d'
+
+    def test_local_export_limit_applies_across_adapter_instances(self):
+        with patch.dict(os.environ, {fusion_adapter._LOCAL_DOCUMENT_COUNT: '749'}):
+            self.adapter.export(self.item, 'f3d', self.path)
+            another = FusionAdapter(self.app, self.fusion)
+            with self.assertRaises(FusionRestartRequired):
+                another.export(self.item, 'f3d', self.path)
+            self.assertEqual(len(self.docs.opened), 1)
+            another.cloud_native = True
+            another.cloud = NS(export_native=lambda item, path, checkpoint, report: path.write_bytes(b'APS'))
+            another.export(self.item, 'f3d', self.path)
+            self.assertEqual(self.path.read_bytes(), b'APS')
+            self.assertEqual(len(self.docs.opened), 1)
 
     def test_unknown_references_allow_cloud_f3z_without_opening_design(self):
         self.item.reference_state = 'unknown'

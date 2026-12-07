@@ -4,7 +4,7 @@ from pathlib import Path
 import tempfile
 import unittest
 from unittest.mock import patch
-from FusionBackupManager.core import (Backup, Item, Store, atomic_json, component,
+from FusionBackupManager.core import (Backup, FusionRestartRequired, Item, Store, atomic_json, component,
                                       fingerprint, verify, formats, DEFAULTS, publish)
 
 
@@ -74,6 +74,28 @@ class BackupTests(unittest.TestCase):
         self.assertEqual(len(Store(self.root).data['files']), 1)
         self.assertFalse(list(self.root.rglob('.export-*')))
         self.assertIn('offline', Path(result['log_path']).read_text(encoding='utf-8'))
+
+    def test_restart_pause_preserves_exports_and_resume_skips_them(self):
+        items = [item(identity='first'), item(identity='second')]
+        adapter = Adapter(items)
+        export = adapter.export
+
+        def export_until_limit(source, fmt, path):
+            if source.file_id == 'second':
+                raise FusionRestartRequired('Restart Fusion')
+            export(source, fmt, path)
+
+        adapter.export = export_until_limit
+        result = Backup(self.root, adapter).run([])
+        self.assertEqual(result['status'], 'RESTART_REQUIRED')
+        self.assertEqual(result['restart_reason'], 'Restart Fusion')
+        self.assertEqual((result['completed'], result['exported'], result['failed']), (1, 1, 0))
+        self.assertFalse((self.root / '.backup.lock').exists())
+        saved = json.loads((self.root / 'last-result.json').read_text(encoding='utf-8'))
+        self.assertEqual(saved['status'], 'RESTART_REQUIRED')
+        resumed, adapter = self.run_backup(items)
+        self.assertEqual((resumed['exported'], resumed['skipped']), (1, 1))
+        self.assertEqual(adapter.calls, [(items[1].key(), 'f3d')])
 
     def test_all_failed_status(self):
         result = Backup(self.root, Adapter([item()], ['file'])).run([])
