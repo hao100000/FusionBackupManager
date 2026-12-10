@@ -171,7 +171,7 @@ class Store:
             self.data = json.loads(self.path.read_text(encoding='utf-8'))
             if (self.data.get('schema_version') != 1 or not isinstance(self.data.get('files'), list)
                     or not isinstance(self.data.get('runs'), list)):
-                raise ValueError('Invalid manifest schema; preserve it and follow TESTING.md recovery')
+                raise ValueError('Invalid manifest schema; preserve it and follow doc/TESTING.md recovery')
             for entry in self.data['files']:
                 if not isinstance(entry, dict) or not all(k in entry for k in ('file_id', 'version_id', 'local_path', 'sha256', 'size', 'format')):
                     raise ValueError('Invalid manifest entry')

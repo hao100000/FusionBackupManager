@@ -619,8 +619,9 @@ FusionBackupManager/
 │   └── ...
 │
 ├── README.md
-├── REQUIREMENTS.md
-├── TESTING.md
+├── doc/
+│   ├── REQUIREMENTS.md
+│   └── TESTING.md
 └── LICENSE
 ```
 
